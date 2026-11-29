@@ -223,6 +223,10 @@ pub enum Cmd {
     Delete(String, u32),
     /// Busca el texto en todas las carpetas de la cuenta, en el servidor.
     Search(String),
+    /// Pregunta cuántos mensajes sin leer hay en la bandeja de entrada.
+    Unseen,
+    /// Mueve el mensaje de una carpeta a otra.
+    Move(String, u32, String),
     Send(Box<Outgoing>),
 }
 
@@ -235,6 +239,10 @@ pub enum Event {
     /// Carpetas ya buscadas y total.
     SearchProgress(usize, usize),
     SearchResults(String, Vec<Header>),
+    /// Mensajes sin leer en la bandeja de entrada.
+    Unseen(u32),
+    /// Un aviso que no corta nada (por ejemplo, carpetas en las que no se pudo buscar).
+    Notice(String),
     Sent,
     Error(String),
 }

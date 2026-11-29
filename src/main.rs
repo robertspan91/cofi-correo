@@ -26,7 +26,8 @@ fn english(es: &'static str) -> &'static str {
         "Añadir cuenta…" => "Add account…",
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
-        "CCO" => "Bcc",
+        "Mover a" => "Move to",
+        "Correo nuevo" => "New mail",
         "Grupo" => "Group",
         "Firma" => "Signature",
         "Buscar en el servidor" => "Search on the server",
@@ -127,6 +128,8 @@ struct Mailbox {
     connecting: bool,
     /// Órdenes enviadas al servidor que aún no han contestado.
     pending: u32,
+    /// Sin leer en la bandeja de entrada, según el servidor; `None` hasta la primera respuesta.
+    unseen: Option<u32>,
 }
 
 impl Mailbox {
@@ -135,7 +138,7 @@ impl Mailbox {
         let (worker_tx, rx) = channel();
         let wake = ctx.clone();
         mail::spawn(worker_rx, worker_tx, move || wake.request_repaint());
-        Self { account, password, tx, rx, folders: Vec::new(), connected: false, connecting: false, pending: 0 }
+        Self { account, password, tx, rx, folders: Vec::new(), connected: false, connecting: false, pending: 0, unseen: None }
     }
 
     fn connect(&mut self) {
@@ -152,6 +155,7 @@ enum Action {
     MarkUnread,
     DeleteMsg(String, u32),
     SetSeen(String, u32, bool),
+    Move(String, u32, String),
     Search,
     CloseSearch,
     Print,
@@ -182,6 +186,8 @@ struct App {
     /// Imágenes adjuntas del mensaje abierto, ya decodificadas.
     images: Vec<egui::TextureHandle>,
     images_ready: bool,
+    /// Cuándo se preguntó por última vez al servidor si hay correo nuevo (segundos de la interfaz).
+    last_check: f64,
     notice: Option<&'static str>,
     error: Option<String>,
     filter: String,
@@ -226,6 +232,7 @@ impl App {
             search_results: false,
             images: Vec::new(),
             images_ready: false,
+            last_check: 0.0,
             notice: None,
             error: None,
             filter: String::new(),
@@ -267,7 +274,7 @@ impl App {
     fn send(&mut self, account: usize, cmd: Cmd) {
         if let Some(mailbox) = self.boxes.get_mut(account) {
             // Marcar leído no contesta; el resto sí, y mientras tanto se muestra actividad.
-            if !matches!(cmd, Cmd::SetSeen(..)) {
+            if !matches!(cmd, Cmd::SetSeen(..) | Cmd::Unseen) {
                 mailbox.pending += 1;
             }
             let _ = mailbox.tx.send(cmd);
@@ -283,16 +290,24 @@ impl App {
         }
     }
 
-    /// Guarda las direcciones de los mensajes listados que aún no se conocían.
-    fn learn_contacts(&mut self) {
+    /// Guarda las direcciones (remitente y destinatarios) de esos mensajes que aún no se conocían.
+    fn learn(&mut self, headers: &[Header]) {
         let mut added = false;
-        for h in &self.messages {
-            let addr = h.from_addr.to_lowercase();
-            if addr.is_empty() || !addr.contains('@') || self.contacts.len() >= 3000 || self.contacts.iter().any(|c| c.to_lowercase().contains(&addr)) {
-                continue;
+        let mut add = |contacts: &mut Vec<String>, name: &str, addr: &str| {
+            let lower = addr.trim().to_lowercase();
+            if lower.is_empty() || !lower.contains('@') || contacts.len() >= 5000 || contacts.iter().any(|c| c.to_lowercase().contains(&lower)) {
+                return;
             }
-            self.contacts.push(if h.from_name.is_empty() || h.from_name == h.from_addr { h.from_addr.clone() } else { format!("{} <{}>", h.from_name.replace([',', ';', '<', '>', '"'], " ").trim(), h.from_addr) });
+            let name = name.replace([',', ';', '<', '>', '"'], " ");
+            let name = name.trim();
+            contacts.push(if name.is_empty() || name.eq_ignore_ascii_case(&lower) { addr.trim().to_string() } else { format!("{name} <{}>", addr.trim()) });
             added = true;
+        };
+        for h in headers {
+            add(&mut self.contacts, &h.from_name, &h.from_addr);
+            for to in h.to.split(',') {
+                add(&mut self.contacts, "", to);
+            }
         }
         if added && !self.demo {
             save_contacts(&self.contacts);
@@ -363,7 +378,7 @@ impl App {
         }
         for (i, event) in events {
             let here = self.current.as_ref().is_some_and(|(account, _)| *account == i);
-            if !matches!(event, Event::Connecting | Event::Connected(_) | Event::SearchProgress(..)) {
+            if !matches!(event, Event::Connecting | Event::Connected(_) | Event::SearchProgress(..) | Event::Unseen(_) | Event::Notice(_)) {
                 self.boxes[i].pending = self.boxes[i].pending.saturating_sub(1);
             }
             match event {
@@ -372,16 +387,35 @@ impl App {
                         self.search = Some((done, total));
                     }
                 }
-                Event::SearchResults(_, list) => {
+                Event::SearchResults(query, mut list) => {
+                    self.learn(&list);
                     if here {
+                        // A lo que da el servidor se suma lo que ya casaba en la carpeta abierta, sin repetir.
+                        let needle = query.to_lowercase();
+                        if !self.search_results {
+                            for h in &self.messages {
+                                let matches = h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle);
+                                if matches && !list.iter().any(|x| x.uid == h.uid && x.folder == h.folder) {
+                                    list.push(h.clone());
+                                }
+                            }
+                        }
+                        list.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
                         self.search = None;
                         self.search_results = true;
                         self.messages = list;
                         self.selected = None;
                         self.body = None;
-                        self.learn_contacts();
                     }
                 }
+                Event::Unseen(count) => {
+                    let before = self.boxes[i].unseen.replace(count);
+                    if before.is_some_and(|b| count > b) {
+                        self.notice = Some("Correo nuevo");
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                    }
+                }
+                Event::Notice(text) => self.error = Some(text),
                 Event::Connecting => {
                     self.boxes[i].connecting = true;
                     self.boxes[i].connected = false;
@@ -395,6 +429,8 @@ impl App {
                         Some(_) => None,
                         None => folders.first().map(|f| f.raw.clone()),
                     };
+                    // Enviados se lee una vez por conexión, solo para aprender direcciones usadas.
+                    let sent = folders.iter().find(|f| f.kind == FolderKind::Sent).map(|f| f.raw.clone()).filter(|f| open.as_ref() != Some(f));
                     self.boxes[i].folders = folders;
                     if let Some(folder) = open {
                         self.current = Some((i, folder.clone()));
@@ -402,12 +438,16 @@ impl App {
                     } else if here {
                         self.close_folder();
                     }
+                    if let Some(sent) = sent {
+                        self.send(i, Cmd::OpenFolder(sent));
+                    }
+                    self.send(i, Cmd::Unseen);
                 }
                 Event::Messages(folder, list) => {
+                    self.learn(&list);
                     if self.current.as_ref().is_some_and(|(account, f)| *account == i && f == &folder) {
                         self.messages = list;
                         self.search_results = false;
-                        self.learn_contacts();
                         if self.selected.is_some_and(|uid| !self.messages.iter().any(|h| h.uid == uid)) {
                             self.selected = None;
                             self.body = None;
@@ -521,6 +561,11 @@ impl App {
                 }
                 if !self.demo {
                     self.send(account, Cmd::SetSeen(folder, uid, seen));
+                }
+            }
+            Action::Move(folder, uid, dest) => {
+                if let Some(account) = self.current.as_ref().map(|(a, _)| *a).filter(|_| !self.demo && folder != dest) {
+                    self.send(account, Cmd::Move(folder, uid, dest));
                 }
             }
             Action::Search => {
@@ -811,6 +856,9 @@ impl App {
                 let ink = if active { NAVY } else { INK };
                 painter.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), ink);
                 painter.text(rect.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, self.folder_label(folder), FontId::proportional(13.5), ink);
+                if let (FolderKind::Inbox, Some(unseen)) = (folder.kind, mailbox.unseen.filter(|n| *n > 0)) {
+                    painter.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, unseen.to_string(), FontId::proportional(12.0), ACCENT);
+                }
                 if response.clicked() && !active {
                     actions.push(Action::OpenFolder(index, folder.raw.clone()));
                 }
@@ -900,6 +948,15 @@ impl App {
                             actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
                             ui.close_menu();
                         }
+                        let folders = self.current.as_ref().and_then(|(account, _)| self.boxes.get(*account)).map(|b| b.folders.as_slice()).unwrap_or(&[]);
+                        ui.menu_button(self.t("Mover a"), |ui| {
+                            for folder in folders.iter().filter(|f| f.raw != h.folder) {
+                                if ui.button(self.folder_label(folder)).clicked() {
+                                    actions.push(Action::Move(h.folder.clone(), h.uid, folder.raw.clone()));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.separator();
                         if ui.button(self.t("Eliminar")).clicked() {
                             actions.push(Action::DeleteMsg(h.folder.clone(), h.uid));
@@ -1049,7 +1106,7 @@ impl App {
                     compose.field = 1;
                 }
                 ui.end_row();
-                ui.label(self.t("CCO"));
+                ui.label("BCC");
                 if ui.add(egui::TextEdit::singleline(&mut compose.out.bcc).desired_width(f32::INFINITY)).has_focus() {
                     compose.field = 2;
                 }
@@ -1140,6 +1197,8 @@ impl App {
             compose.sending = true;
             self.error = None;
             self.notice = None;
+            let recipients = Header { to: format!("{},{},{}", compose.out.to, compose.out.cc, compose.out.bcc).replace(';', ","), ..Header::default() };
+            self.learn(&[recipients]);
             self.send(compose.from, Cmd::Send(Box::new(compose.out.clone())));
         }
         if open {
@@ -1346,6 +1405,22 @@ impl eframe::App for App {
         if self.compose.is_none() && self.account_dialog.is_none() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             actions.push(Action::Delete);
         }
+        // Cada tres minutos: cuántos sin leer hay en cada cuenta y, si no se está buscando, la carpeta abierta.
+        let now = ctx.input(|i| i.time);
+        if !self.demo && now - self.last_check > 180.0 {
+            self.last_check = now;
+            for i in 0..self.boxes.len() {
+                if self.boxes[i].connected {
+                    self.send(i, Cmd::Unseen);
+                }
+            }
+            if let (false, None, Some((account, folder))) = (self.search_results, self.search, self.current.clone()) {
+                if self.boxes.get(account).is_some_and(|b| b.connected && b.pending == 0) {
+                    self.send(account, Cmd::OpenFolder(folder));
+                }
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(20));
         self.title_bar(ctx);
         self.ribbon(ctx, &mut actions);
         self.status_bar(ctx);
@@ -1435,6 +1510,8 @@ fn check(args: &[String]) -> i32 {
                     println!("  {} | uid {} | {}", h.folder, h.uid, h.subject);
                 }
             }
+            Event::Unseen(count) => println!("sin leer en la bandeja de entrada: {count}"),
+            Event::Notice(text) => println!("aviso: {text}"),
             Event::Sent => {}
             Event::Error(e) => {
                 eprintln!("error: {e}");

@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 /// Cuántos mensajes recientes se listan por carpeta.
-const PAGE: u32 = 200;
+const PAGE: u32 = 1000;
 /// Cuántos resultados de una búsqueda en el servidor se traen por carpeta.
 const SEARCH_PER_FOLDER: usize = 50;
 
@@ -132,19 +132,34 @@ impl<T: Read + Write> Conn<T> {
         let folders = self.all.clone();
         let quoted = query.replace('\\', "\\\\").replace('"', "\\\"");
         let mut out = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
         for (i, folder) in folders.iter().enumerate() {
             send(Event::SearchProgress(i, folders.len()));
-            if self.select(folder).is_err() {
+            if let Err(e) = self.select(folder) {
+                failed.push(format!("{} ({e})", decode_mutf7(folder)));
                 continue;
             }
-            let found = match self.session.uid_search(format!("CHARSET UTF-8 TEXT \"{quoted}\"")) {
-                Ok(found) => found,
-                // Servidores que no admiten CHARSET: con texto ASCII la búsqueda sin él da lo mismo.
-                Err(_) if query.is_ascii() => match self.session.uid_search(format!("TEXT \"{quoted}\"")) {
-                    Ok(found) => found,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
+            // TEXT busca en cabeceras y cuerpo. Si el servidor rechaza una forma, se prueba la siguiente;
+            // la última mira solo asunto, remitente y destinatario.
+            let mut attempts = vec![format!("CHARSET UTF-8 TEXT \"{quoted}\"")];
+            if query.is_ascii() {
+                attempts.push(format!("TEXT \"{quoted}\""));
+                attempts.push(format!("OR OR SUBJECT \"{quoted}\" FROM \"{quoted}\" TO \"{quoted}\""));
+            }
+            let mut found = None;
+            let mut last_error = String::new();
+            for attempt in attempts {
+                match self.session.uid_search(attempt) {
+                    Ok(uids) => {
+                        found = Some(uids);
+                        break;
+                    }
+                    Err(e) => last_error = err(e),
+                }
+            }
+            let Some(found) = found else {
+                failed.push(format!("{} ({last_error})", decode_mutf7(folder)));
+                continue;
             };
             let mut uids: Vec<u32> = found.into_iter().collect();
             uids.sort_unstable_by(|a, b| b.cmp(a));
@@ -153,8 +168,13 @@ impl<T: Read + Write> Conn<T> {
                 continue;
             }
             let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-            let Ok(fetched) = self.session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER])") else { continue };
-            out.extend(fetched.iter().filter_map(|f| to_header(f, folder)));
+            match self.session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER])") {
+                Ok(fetched) => out.extend(fetched.iter().filter_map(|f| to_header(f, folder))),
+                Err(e) => failed.push(format!("{} ({e})", decode_mutf7(folder))),
+            }
+        }
+        if !failed.is_empty() {
+            send(Event::Notice(format!("No se pudo buscar en: {}", failed.join("; "))));
         }
         send(Event::SearchProgress(folders.len(), folders.len()));
         out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.uid.cmp(&a.uid)));
@@ -174,6 +194,19 @@ impl<T: Read + Write> Conn<T> {
         self.ensure(folder)?;
         let op = if seen { "+FLAGS (\\Seen)" } else { "-FLAGS (\\Seen)" };
         self.session.uid_store(uid.to_string(), op).map_err(err)?;
+        Ok(())
+    }
+
+    fn move_to(&mut self, folder: &str, uid: u32, dest: &str) -> Result<(), String> {
+        self.ensure(folder)?;
+        let uid = uid.to_string();
+        if self.session.uid_mv(&uid, dest).is_ok() {
+            return Ok(());
+        }
+        // Servidores sin MOVE: copiar, marcar borrado y purgar.
+        self.session.uid_copy(&uid, dest).map_err(err)?;
+        self.session.uid_store(&uid, "+FLAGS (\\Deleted)").map_err(err)?;
+        self.session.expunge().map_err(err)?;
         Ok(())
     }
 
@@ -221,6 +254,12 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
                 Err(e) => Err(e),
             },
             Cmd::Delete(folder, uid) => conn.delete(&folder, uid).map(|()| Event::Deleted(folder, uid)),
+            Cmd::Move(folder, uid, dest) => conn.move_to(&folder, uid, &dest).map(|()| Event::Deleted(folder, uid)),
+            Cmd::Unseen => match conn.session.status("INBOX", "(UNSEEN)") {
+                Ok(mailbox) => Ok(Event::Unseen(mailbox.unseen.unwrap_or(0))),
+                // Es una consulta periódica: si falla, se calla y se repite en la siguiente vuelta.
+                Err(_) => continue,
+            },
             Cmd::Search(query) => conn.search(&query, send).map(|list| Event::SearchResults(query, list)),
             Cmd::Send(out) => send_mail(account, password, &out).map(|bytes| {
                 // Copia en Enviados. Si falla, el correo ya salió: no se trata como error de envío.

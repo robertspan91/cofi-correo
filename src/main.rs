@@ -13,6 +13,7 @@ const ACCENT: Color32 = Color32::from_rgb(0x14, 0x70, 0x9A);
 const ACCENT_SOFT: Color32 = Color32::from_rgb(0xDD, 0xEE, 0xF6);
 const MUTED: Color32 = Color32::from_rgb(0x66, 0x6E, 0x74);
 const INK: Color32 = Color32::from_rgb(0x1E, 0x26, 0x2C);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PANEL: Color32 = Color32::from_rgb(0xF6, 0xF6, 0xF6);
 
 /// Textos de la interfaz: el español es la clave; aquí va su versión en inglés.
@@ -25,6 +26,21 @@ fn english(es: &'static str) -> &'static str {
         "Añadir cuenta…" => "Add account…",
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
+        "CCO" => "Bcc",
+        "Grupo" => "Group",
+        "Firma" => "Signature",
+        "Buscar en el servidor" => "Search on the server",
+        "Buscando en el servidor…" => "Searching the server…",
+        "Resultados del servidor" => "Server results",
+        "Cerrar" => "Close",
+        "Abrir" => "Open",
+        "Marcar como leído" => "Mark as read",
+        "Marcar como no leído" => "Mark as unread",
+        "Ver en el navegador" => "Open in browser",
+        "Imprimir" => "Print",
+        "Sincronizando…" => "Syncing…",
+        "Puedes arrastrar archivos a esta ventana para adjuntarlos." => "You can drag files onto this window to attach them.",
+        "Se abre en el navegador; imprime desde allí con Ctrl+P." => "Opens in the browser; print from there with Ctrl+P.",
         "Salir" => "Exit",
         "Nuevo\ncorreo" => "New\nemail",
         "Responder" => "Reply",
@@ -96,6 +112,8 @@ struct Compose {
     from: usize,
     out: Outgoing,
     sending: bool,
+    /// El último campo de direcciones con el cursor: 0 Para, 1 CC, 2 CCO.
+    field: u8,
 }
 
 /// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
@@ -107,6 +125,8 @@ struct Mailbox {
     folders: Vec<Folder>,
     connected: bool,
     connecting: bool,
+    /// Órdenes enviadas al servidor que aún no han contestado.
+    pending: u32,
 }
 
 impl Mailbox {
@@ -115,7 +135,7 @@ impl Mailbox {
         let (worker_tx, rx) = channel();
         let wake = ctx.clone();
         mail::spawn(worker_rx, worker_tx, move || wake.request_repaint());
-        Self { account, password, tx, rx, folders: Vec::new(), connected: false, connecting: false }
+        Self { account, password, tx, rx, folders: Vec::new(), connected: false, connecting: false, pending: 0 }
     }
 
     fn connect(&mut self) {
@@ -130,9 +150,14 @@ enum Action {
     Forward,
     Delete,
     MarkUnread,
+    DeleteMsg(String, u32),
+    SetSeen(String, u32, bool),
+    Search,
+    CloseSearch,
+    Print,
     Refresh,
     OpenFolder(usize, String),
-    OpenMessage(u32),
+    OpenMessage(String, u32),
     Account(Option<usize>),
     Quit,
 }
@@ -145,7 +170,18 @@ struct App {
     current: Option<(usize, String)>,
     messages: Vec<Header>,
     selected: Option<u32>,
+    /// La carpeta del mensaje seleccionado: junto con `selected` lo identifica (los uid se repiten entre carpetas).
+    selected_folder: String,
     body: Option<Body>,
+    /// Direcciones vistas, para proponerlas al escribir destinatarios.
+    contacts: Vec<String>,
+    /// Búsqueda en el servidor en curso: carpetas hechas y total.
+    search: Option<(usize, usize)>,
+    /// La lista muestra resultados del servidor en vez de la carpeta.
+    search_results: bool,
+    /// Imágenes adjuntas del mensaje abierto, ya decodificadas.
+    images: Vec<egui::TextureHandle>,
+    images_ready: bool,
     notice: Option<&'static str>,
     error: Option<String>,
     filter: String,
@@ -183,7 +219,13 @@ impl App {
             current: None,
             messages: Vec::new(),
             selected: None,
+            selected_folder: String::new(),
             body: None,
+            contacts: if demo { Vec::new() } else { load_contacts() },
+            search: None,
+            search_results: false,
+            images: Vec::new(),
+            images_ready: false,
             notice: None,
             error: None,
             filter: String::new(),
@@ -222,9 +264,60 @@ impl App {
         }
     }
 
-    fn send(&self, account: usize, cmd: Cmd) {
-        if let Some(mailbox) = self.boxes.get(account) {
+    fn send(&mut self, account: usize, cmd: Cmd) {
+        if let Some(mailbox) = self.boxes.get_mut(account) {
+            // Marcar leído no contesta; el resto sí, y mientras tanto se muestra actividad.
+            if !matches!(cmd, Cmd::SetSeen(..)) {
+                mailbox.pending += 1;
+            }
             let _ = mailbox.tx.send(cmd);
+        }
+    }
+
+    fn signature(&self, account: usize) -> String {
+        let signature = self.boxes.get(account).map(|b| b.account.signature.trim()).unwrap_or("");
+        if signature.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n-- \n{signature}")
+        }
+    }
+
+    /// Guarda las direcciones de los mensajes listados que aún no se conocían.
+    fn learn_contacts(&mut self) {
+        let mut added = false;
+        for h in &self.messages {
+            let addr = h.from_addr.to_lowercase();
+            if addr.is_empty() || !addr.contains('@') || self.contacts.len() >= 3000 || self.contacts.iter().any(|c| c.to_lowercase().contains(&addr)) {
+                continue;
+            }
+            self.contacts.push(if h.from_name.is_empty() || h.from_name == h.from_addr { h.from_addr.clone() } else { format!("{} <{}>", h.from_name.replace([',', ';', '<', '>', '"'], " ").trim(), h.from_addr) });
+            added = true;
+        }
+        if added && !self.demo {
+            save_contacts(&self.contacts);
+        }
+    }
+
+    fn is_selected(&self, h: &Header) -> bool {
+        self.selected == Some(h.uid) && self.selected_folder == h.folder
+    }
+
+    /// Abre el mensaje (o el borrador) como página en el navegador, de donde también se imprime.
+    /// La página prohíbe los scripts: el HTML de un correo no se ejecuta.
+    fn open_page(&mut self, title: &str, meta: &[(&str, String)], html: Option<&str>, text: &str) {
+        let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let rows: String = meta.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("<tr><td style=\"color:#666;padding-right:12px\">{}</td><td>{}</td></tr>", esc(k), esc(v))).collect();
+        let content = match html {
+            Some(html) => html.to_string(),
+            None => format!("<pre style=\"white-space:pre-wrap;font:14px/1.5 sans-serif\">{}</pre>", esc(text)),
+        };
+        let page = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'\"><title>{t}</title><div style=\"font:14px sans-serif;border-bottom:1px solid #ccc;margin-bottom:14px;padding-bottom:10px\"><h2 style=\"margin:0 0 8px\">{t}</h2><table>{rows}</table></div>{content}", t = esc(title));
+        let dir = std::env::temp_dir().join("cofi-correo");
+        let path = dir.join("mensaje.html");
+        let result = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, page)).map_err(|e| e.to_string()).and_then(|()| open::that(&path).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            self.error = Some(e);
         }
     }
 
@@ -258,7 +351,7 @@ impl App {
 
     fn selected_header(&self) -> Option<&Header> {
         let uid = self.selected?;
-        self.messages.iter().find(|h| h.uid == uid)
+        self.messages.iter().find(|h| h.uid == uid && h.folder == self.selected_folder)
     }
 
     fn poll(&mut self) {
@@ -270,7 +363,25 @@ impl App {
         }
         for (i, event) in events {
             let here = self.current.as_ref().is_some_and(|(account, _)| *account == i);
+            if !matches!(event, Event::Connecting | Event::Connected(_) | Event::SearchProgress(..)) {
+                self.boxes[i].pending = self.boxes[i].pending.saturating_sub(1);
+            }
             match event {
+                Event::SearchProgress(done, total) => {
+                    if here {
+                        self.search = Some((done, total));
+                    }
+                }
+                Event::SearchResults(_, list) => {
+                    if here {
+                        self.search = None;
+                        self.search_results = true;
+                        self.messages = list;
+                        self.selected = None;
+                        self.body = None;
+                        self.learn_contacts();
+                    }
+                }
                 Event::Connecting => {
                     self.boxes[i].connecting = true;
                     self.boxes[i].connected = false;
@@ -295,6 +406,8 @@ impl App {
                 Event::Messages(folder, list) => {
                     if self.current.as_ref().is_some_and(|(account, f)| *account == i && f == &folder) {
                         self.messages = list;
+                        self.search_results = false;
+                        self.learn_contacts();
                         if self.selected.is_some_and(|uid| !self.messages.iter().any(|h| h.uid == uid)) {
                             self.selected = None;
                             self.body = None;
@@ -303,16 +416,18 @@ impl App {
                 }
                 Event::Body(body) => {
                     if here && self.selected == Some(body.uid) {
-                        if let Some(h) = self.messages.iter_mut().find(|h| h.uid == body.uid) {
+                        let folder = self.selected_folder.clone();
+                        if let Some(h) = self.messages.iter_mut().find(|h| h.uid == body.uid && h.folder == folder) {
                             h.seen = true;
                         }
                         self.body = Some(*body);
+                        self.images_ready = false;
                     }
                 }
-                Event::Deleted(uid) => {
+                Event::Deleted(folder, uid) => {
                     if here {
-                        self.messages.retain(|h| h.uid != uid);
-                        if self.selected == Some(uid) {
+                        self.messages.retain(|h| h.uid != uid || h.folder != folder);
+                        if self.selected == Some(uid) && self.selected_folder == folder {
                             self.selected = None;
                             self.body = None;
                         }
@@ -327,6 +442,9 @@ impl App {
                         c.sending = false;
                     }
                     self.boxes[i].connecting = false;
+                    if here {
+                        self.search = None;
+                    }
                     self.error = Some(format!("{}: {e}", self.boxes[i].account.email));
                 }
             }
@@ -344,7 +462,8 @@ impl App {
             Action::Compose => {
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
                 self.notice = None;
-                self.compose = Some(Compose { from, ..Compose::default() });
+                let out = Outgoing { body: self.signature(from), ..Outgoing::default() };
+                self.compose = Some(Compose { from, out, ..Compose::default() });
             }
             Action::Reply { all } => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
@@ -358,35 +477,73 @@ impl App {
                     String::new()
                 };
                 let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-                let out = Outgoing { to, cc, subject, body: self.quote(&h, &b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
-                self.compose = Some(Compose { from, out, sending: false });
+                let out = Outgoing { to, cc, subject, bcc: String::new(), body: format!("{}{}", self.signature(from), self.quote(&h, &b)), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+                self.compose = Some(Compose { from, out, sending: false, field: 0 });
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
                 let out = Outgoing { subject: format!("Fwd: {}", h.subject), body: intro, attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-                self.compose = Some(Compose { from, out, sending: false });
+                self.compose = Some(Compose { from, out, sending: false, field: 0 });
             }
             Action::Delete => {
-                if let (Some((account, folder)), Some(uid)) = (self.current.clone(), self.selected) {
-                    if self.demo {
-                        self.messages.retain(|h| h.uid != uid);
-                        self.selected = None;
-                        self.body = None;
-                    } else {
-                        self.send(account, Cmd::Delete(folder, uid));
-                    }
+                if let Some(uid) = self.selected {
+                    let folder = self.selected_folder.clone();
+                    self.apply(Action::DeleteMsg(folder, uid), ctx);
                 }
             }
             Action::MarkUnread => {
-                if let (Some((account, folder)), Some(uid)) = (self.current.clone(), self.selected) {
-                    if let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid) {
-                        h.seen = false;
+                if let Some(uid) = self.selected {
+                    let folder = self.selected_folder.clone();
+                    self.apply(Action::SetSeen(folder, uid, false), ctx);
+                }
+            }
+            Action::DeleteMsg(folder, uid) => {
+                let Some(account) = self.current.as_ref().map(|(a, _)| *a) else { return };
+                if self.demo {
+                    self.messages.retain(|h| h.uid != uid || h.folder != folder);
+                    if self.selected == Some(uid) {
+                        self.selected = None;
+                        self.body = None;
                     }
+                } else {
+                    self.send(account, Cmd::Delete(folder, uid));
+                }
+            }
+            Action::SetSeen(folder, uid, seen) => {
+                let Some(account) = self.current.as_ref().map(|(a, _)| *a) else { return };
+                let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid && h.folder == folder) else { return };
+                h.seen = seen;
+                if !seen && self.selected == Some(uid) && self.selected_folder == folder {
                     self.selected = None;
                     self.body = None;
-                    self.send(account, Cmd::SetSeen(folder, uid, false));
+                }
+                if !self.demo {
+                    self.send(account, Cmd::SetSeen(folder, uid, seen));
+                }
+            }
+            Action::Search => {
+                let query = self.filter.trim().to_string();
+                let account = self.current.as_ref().map(|(a, _)| *a);
+                if let (false, Some(account)) = (query.is_empty() || self.demo || self.search.is_some(), account) {
+                    self.search = Some((0, 0));
+                    self.error = None;
+                    self.send(account, Cmd::Search(query));
+                }
+            }
+            Action::CloseSearch => {
+                self.search_results = false;
+                self.filter.clear();
+                if let Some((account, folder)) = self.current.clone() {
+                    self.apply(Action::OpenFolder(account, folder), ctx);
+                }
+            }
+            Action::Print => {
+                if let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) {
+                    let meta = [(self.t("De"), format!("{} <{}>", h.from_name, h.from_addr)), (self.t("Para"), b.to.clone()), (self.t("CC"), b.cc.clone()), ("", format_date(h.timestamp, true))];
+                    let meta: Vec<(&str, String)> = meta.into_iter().map(|(k, v)| (if k.is_empty() { "·" } else { k }, v)).collect();
+                    self.open_page(&h.subject, &meta, b.html.as_deref(), &b.text);
                 }
             }
             Action::Refresh => {
@@ -419,6 +576,7 @@ impl App {
                 self.selected = None;
                 self.body = None;
                 self.notice = None;
+                self.search_results = false;
                 if self.demo {
                     self.demo_messages(account, &folder);
                 } else {
@@ -426,12 +584,14 @@ impl App {
                     self.send(account, Cmd::OpenFolder(folder));
                 }
             }
-            Action::OpenMessage(uid) => {
+            Action::OpenMessage(folder, uid) => {
                 self.selected = Some(uid);
+                self.selected_folder = folder.clone();
                 self.body = None;
+                self.images_ready = false;
                 if self.demo {
                     self.demo_body(uid);
-                } else if let Some((account, folder)) = self.current.clone() {
+                } else if let Some(account) = self.current.as_ref().map(|(a, _)| *a) {
                     self.send(account, Cmd::FetchBody(folder, uid));
                 }
             }
@@ -523,7 +683,10 @@ impl App {
                                 actions.push(Action::Forward);
                             }
                         });
-                        self.group(ui, "Organizar", 160.0, |app, ui| {
+                        self.group(ui, "Organizar", 244.0, |app, ui| {
+                            if app.big(ui, "📄", "Imprimir", has, false) {
+                                actions.push(Action::Print);
+                            }
                             if app.big(ui, "🗑", "Eliminar", picked, false) {
                                 actions.push(Action::Delete);
                             }
@@ -583,58 +746,107 @@ impl App {
     }
 
     fn folders_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        egui::SidePanel::left("folders").resizable(true).default_width(210.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 10))).show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt("folders").show(ui, |ui| {
-                for (index, mailbox) in self.boxes.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(10.0);
+        egui::SidePanel::left("folders").resizable(true).default_width(230.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 10))).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("folders").auto_shrink([false, false]).show(ui, |ui| {
+                // Primero los grupos (por orden de aparición), cada uno plegable; después las cuentas sueltas.
+                let mut groups: Vec<String> = Vec::new();
+                for mailbox in &self.boxes {
+                    let group = mailbox.account.group.trim();
+                    if !group.is_empty() && !groups.iter().any(|g| g == group) {
+                        groups.push(group.to_string());
                     }
-                    // Cabecera de la cuenta: su dirección y un punto que dice si está conectada.
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                    let painter = ui.painter_at(rect);
-                    let dot = if mailbox.connected {
-                        Color32::from_rgb(0x2E, 0x9E, 0x5B)
-                    } else if mailbox.connecting {
-                        Color32::from_rgb(0xD9, 0xA4, 0x06)
-                    } else {
-                        Color32::from_rgb(0xB5, 0xBA, 0xBE)
-                    };
-                    painter.circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.0, dot);
-                    painter.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, &mailbox.account.email, FontId::proportional(12.5), NAVY);
-                    for folder in &mailbox.folders {
-                        let active = self.current.as_ref().is_some_and(|(account, f)| *account == index && f == &folder.raw);
-                        let icon = match folder.kind {
-                            FolderKind::Inbox => "📥",
-                            FolderKind::Sent => "📤",
-                            FolderKind::Drafts => "📝",
-                            FolderKind::Trash => "🗑",
-                            FolderKind::Junk => "🚫",
-                            FolderKind::Archive => "🗄",
-                            FolderKind::Other => "📁",
-                        };
-                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                        let painter = ui.painter_at(rect);
-                        if active {
-                            painter.rect_filled(rect, 5.0, ACCENT_SOFT);
-                            painter.rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.5, ACCENT);
-                        } else if response.hovered() {
-                            painter.rect_filled(rect, 5.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
+                }
+                for group in &groups {
+                    egui::CollapsingHeader::new(RichText::new(group).strong().color(NAVY)).id_salt(("group", group)).default_open(true).show(ui, |ui| {
+                        for index in 0..self.boxes.len() {
+                            if self.boxes[index].account.group.trim() == group {
+                                self.account_folders(ui, index, actions);
+                            }
                         }
-                        let ink = if active { NAVY } else { INK };
-                        painter.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), ink);
-                        painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, self.folder_label(folder), FontId::proportional(13.5), ink);
-                        if response.clicked() && !active {
-                            actions.push(Action::OpenFolder(index, folder.raw.clone()));
-                        }
+                    });
+                }
+                for index in 0..self.boxes.len() {
+                    if self.boxes[index].account.group.trim().is_empty() {
+                        self.account_folders(ui, index, actions);
                     }
                 }
             });
         });
     }
 
+    /// Una cuenta en el panel: su dirección (con un punto que dice si está conectada) y, plegables, sus carpetas.
+    fn account_folders(&self, ui: &mut egui::Ui, index: usize, actions: &mut Vec<Action>) {
+        let mailbox = &self.boxes[index];
+        let current = self.current.as_ref().is_some_and(|(account, _)| *account == index);
+        let dot = if mailbox.connected {
+            Color32::from_rgb(0x2E, 0x9E, 0x5B)
+        } else if mailbox.connecting {
+            Color32::from_rgb(0xD9, 0xA4, 0x06)
+        } else {
+            Color32::from_rgb(0xB5, 0xBA, 0xBE)
+        };
+        let mut title = egui::text::LayoutJob::default();
+        title.append("• ", 0.0, egui::TextFormat { font_id: FontId::proportional(16.0), color: dot, ..Default::default() });
+        title.append(&mailbox.account.email, 0.0, egui::TextFormat { font_id: FontId::proportional(12.5), color: NAVY, ..Default::default() });
+        egui::CollapsingHeader::new(title).id_salt(("account", index)).default_open(current || self.boxes.len() <= 2).show(ui, |ui| {
+            for folder in &mailbox.folders {
+                let active = current && self.current.as_ref().is_some_and(|(_, f)| f == &folder.raw);
+                let icon = match folder.kind {
+                    FolderKind::Inbox => "📥",
+                    FolderKind::Sent => "📤",
+                    FolderKind::Drafts => "📝",
+                    FolderKind::Trash => "🗑",
+                    FolderKind::Junk => "🚫",
+                    FolderKind::Archive => "🗄",
+                    FolderKind::Other => "📁",
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                let painter = ui.painter_at(rect);
+                if active {
+                    painter.rect_filled(rect, 5.0, ACCENT_SOFT);
+                    painter.rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.5, ACCENT);
+                } else if response.hovered() {
+                    painter.rect_filled(rect, 5.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
+                }
+                let ink = if active { NAVY } else { INK };
+                painter.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), ink);
+                painter.text(rect.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, self.folder_label(folder), FontId::proportional(13.5), ink);
+                if response.clicked() && !active {
+                    actions.push(Action::OpenFolder(index, folder.raw.clone()));
+                }
+            }
+        });
+    }
+
     fn list_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::SidePanel::left("list").resizable(true).default_width(390.0).frame(egui::Frame::new().fill(Color32::WHITE)).show(ctx, |ui| {
-            let needle = self.filter.trim().to_lowercase();
+            // Búsqueda en el servidor: el botón aparece al escribir; mientras busca, una barra de avance.
+            if let Some((done, total)) = self.search {
+                egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.label(RichText::new(self.t("Buscando en el servidor…")).size(12.0).color(MUTED));
+                    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total}")).animate(true));
+                });
+            } else if self.search_results {
+                egui::Frame::new().fill(ACCENT_SOFT).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}: {}", self.t("Resultados del servidor"), self.messages.len())).color(NAVY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(format!("✕ {}", self.t("Cerrar"))).clicked() {
+                                actions.push(Action::CloseSearch);
+                            }
+                        });
+                    });
+                });
+            } else if !self.filter.trim().is_empty() {
+                egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    if ui.add_enabled(!self.demo, egui::Button::new(format!("🔍 {}", self.t("Buscar en el servidor")))).clicked() {
+                        actions.push(Action::Search);
+                    }
+                });
+            }
+            // Los resultados del servidor ya vienen filtrados; el filtro local solo aplica a la carpeta.
+            let needle = if self.search_results { String::new() } else { self.filter.trim().to_lowercase() };
             let rows: Vec<&Header> = self.messages.iter().filter(|h| needle.is_empty() || h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle)).collect();
             if rows.is_empty() {
                 ui.add_space(24.0);
@@ -644,7 +856,7 @@ impl App {
             egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for h in rows {
-                    let active = self.selected == Some(h.uid);
+                    let active = self.is_selected(h);
                     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
                     let painter = ui.painter_at(rect);
                     if active {
@@ -652,11 +864,16 @@ impl App {
                     } else if response.hovered() {
                         painter.rect_filled(rect, 0.0, Color32::from_rgb(0xF3, 0xF7, 0xF9));
                     }
-                    if !h.seen {
-                        painter.rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, ACCENT);
-                    }
                     painter.line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(1.0_f32, Color32::from_rgb(0xEC, 0xEC, 0xEC)));
-                    let x = rect.left() + 14.0;
+                    // La franja izquierda: un punto si está sin leer; al pulsarla cambia entre leído y no leído.
+                    let strip = egui::Rect::from_min_size(rect.min, vec2(18.0, rect.height()));
+                    let strip_response = ui.interact(strip, ui.id().with(("seen", &h.folder, h.uid)), Sense::click()).on_hover_text(self.t(if h.seen { "Marcar como no leído" } else { "Marcar como leído" }));
+                    if !h.seen {
+                        painter.circle_filled(strip.center(), 4.5, ACCENT);
+                    } else if strip_response.hovered() {
+                        painter.circle_stroke(strip.center(), 4.5, egui::Stroke::new(1.5_f32, ACCENT));
+                    }
+                    let x = rect.left() + 22.0;
                     let date = format_date(h.timestamp, false);
                     let date_rect = painter.text(egui::pos2(rect.right() - 10.0, rect.top() + 10.0), Align2::RIGHT_TOP, date, FontId::proportional(11.5), MUTED);
                     let text = ui.painter_at(egui::Rect::from_min_max(rect.min, egui::pos2(date_rect.left() - 8.0, rect.bottom())));
@@ -666,10 +883,29 @@ impl App {
                     let wide = ui.painter_at(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 10.0, rect.bottom())));
                     let subject = if h.subject.is_empty() { self.t("(sin asunto)") } else { h.subject.as_str() };
                     wide.text(egui::pos2(x, rect.top() + 28.0), Align2::LEFT_TOP, subject, FontId::proportional(13.0), if h.seen { MUTED } else { ACCENT });
-                    wide.text(egui::pos2(x, rect.top() + 45.0), Align2::LEFT_TOP, &h.from_addr, FontId::proportional(11.0), MUTED);
-                    if response.clicked() && !active {
-                        actions.push(Action::OpenMessage(h.uid));
+                    // En resultados del servidor, la tercera línea dice además en qué carpeta está.
+                    let third = if self.search_results { format!("{} · {}", mail::decode_mutf7(&h.folder), h.from_addr) } else { h.from_addr.clone() };
+                    wide.text(egui::pos2(x, rect.top() + 45.0), Align2::LEFT_TOP, third, FontId::proportional(11.0), MUTED);
+                    if strip_response.clicked() {
+                        actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
+                    } else if response.clicked() && !active {
+                        actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
                     }
+                    response.context_menu(|ui| {
+                        if ui.button(self.t("Abrir")).clicked() {
+                            actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
+                            ui.close_menu();
+                        }
+                        if ui.button(self.t(if h.seen { "Marcar como no leído" } else { "Marcar como leído" })).clicked() {
+                            actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(self.t("Eliminar")).clicked() {
+                            actions.push(Action::DeleteMsg(h.folder.clone(), h.uid));
+                            ui.close_menu();
+                        }
+                    });
                 }
             });
         });
@@ -713,6 +949,29 @@ impl App {
             }
             egui::ScrollArea::vertical().id_salt("body").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
+                // Las imágenes adjuntas (y las incrustadas en el mensaje) se muestran debajo del texto.
+                if !self.images_ready {
+                    self.images_ready = true;
+                    self.images.clear();
+                    for (i, a) in body.attachments.iter().enumerate() {
+                        let lower = a.name.to_lowercase();
+                        let is_image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|ext| lower.ends_with(ext));
+                        if !is_image || a.data.len() > 25_000_000 || self.images.len() >= 12 {
+                            continue;
+                        }
+                        if let Ok(decoded) = image::load_from_memory(&a.data) {
+                            let rgba = decoded.thumbnail(1600, 4000).to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            self.images.push(ui.ctx().load_texture(format!("adjunto-{i}"), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR));
+                        }
+                    }
+                }
+                for texture in &self.images {
+                    let size = texture.size_vec2();
+                    let width = size.x.min(ui.available_width());
+                    ui.add_space(10.0);
+                    ui.image((texture.id(), vec2(width, size.y * width / size.x)));
+                }
             });
             if let Some(i) = save {
                 let a = &body.attachments[i];
@@ -746,12 +1005,19 @@ impl App {
                         self.t(notice)
                     } else if self.boxes.iter().any(|b| b.connecting) {
                         self.t("Conectando…")
+                    } else if self.boxes.iter().any(|b| b.pending > 0) {
+                        self.t("Sincronizando…")
                     } else if !self.boxes.is_empty() && self.boxes.iter().all(|b| b.connected) {
                         self.t("Conectado")
                     } else {
                         self.t("Sin conexión")
                     };
+                    ui.label(RichText::new(format!("{APP_NAME} {VERSION}")).size(12.0).color(MUTED));
+                    ui.separator();
                     ui.label(RichText::new(text).size(12.0).color(MUTED));
+                    if !self.demo && self.boxes.iter().any(|b| b.connecting || b.pending > 0) {
+                        ui.add(egui::Spinner::new().size(13.0));
+                    }
                 });
             });
         });
@@ -774,17 +1040,63 @@ impl App {
                     ui.end_row();
                 }
                 ui.label(self.t("Para"));
-                ui.add(egui::TextEdit::singleline(&mut compose.out.to).desired_width(f32::INFINITY));
+                if ui.add(egui::TextEdit::singleline(&mut compose.out.to).desired_width(f32::INFINITY)).has_focus() {
+                    compose.field = 0;
+                }
                 ui.end_row();
                 ui.label(self.t("CC"));
-                ui.add(egui::TextEdit::singleline(&mut compose.out.cc).desired_width(f32::INFINITY));
+                if ui.add(egui::TextEdit::singleline(&mut compose.out.cc).desired_width(f32::INFINITY)).has_focus() {
+                    compose.field = 1;
+                }
+                ui.end_row();
+                ui.label(self.t("CCO"));
+                if ui.add(egui::TextEdit::singleline(&mut compose.out.bcc).desired_width(f32::INFINITY)).has_focus() {
+                    compose.field = 2;
+                }
                 ui.end_row();
                 ui.label(self.t("Asunto"));
                 ui.add(egui::TextEdit::singleline(&mut compose.out.subject).desired_width(f32::INFINITY));
                 ui.end_row();
             });
+            // Direcciones conocidas que casan con lo último escrito en el campo de destinatarios activo.
+            {
+                let target = match compose.field {
+                    1 => &mut compose.out.cc,
+                    2 => &mut compose.out.bcc,
+                    _ => &mut compose.out.to,
+                };
+                let cut = target.rfind([',', ';']).map(|i| i + 1).unwrap_or(0);
+                let token = target[cut..].trim().to_lowercase();
+                if token.chars().count() >= 2 {
+                    let matches: Vec<String> = self.contacts.iter().filter(|c| c.to_lowercase().contains(&token) && !target.contains(c.as_str())).take(6).cloned().collect();
+                    let mut pick = None;
+                    if !matches.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for contact in &matches {
+                                if ui.small_button(contact).clicked() {
+                                    pick = Some(contact.clone());
+                                }
+                            }
+                        });
+                    }
+                    if let Some(contact) = pick {
+                        target.truncate(cut);
+                        if cut > 0 {
+                            target.push(' ');
+                        }
+                        target.push_str(&contact);
+                        target.push_str(", ");
+                    }
+                }
+            }
             ui.horizontal_wrapped(|ui| {
-                if ui.button(self.t("Adjuntar…")).clicked() {
+                if ui.button(format!("📄 {}", self.t("Imprimir"))).on_hover_text(self.t("Se abre en el navegador; imprime desde allí con Ctrl+P.")).clicked() {
+                    let from = self.boxes.get(compose.from).map(|b| b.account.email.clone()).unwrap_or_default();
+                    let meta = [(self.t("De"), from), (self.t("Para"), compose.out.to.clone()), (self.t("CC"), compose.out.cc.clone())];
+                    let (subject, text) = (compose.out.subject.clone(), compose.out.body.clone());
+                    self.open_page(&subject, &meta, None, &text);
+                }
+                if ui.button(self.t("Adjuntar…")).on_hover_text(self.t("Puedes arrastrar archivos a esta ventana para adjuntarlos.")).clicked() {
                     if let Some(paths) = rfd::FileDialog::new().pick_files() {
                         for path in paths {
                             match std::fs::read(&path) {
@@ -816,6 +1128,14 @@ impl App {
                 }
             });
         });
+        // Archivos soltados sobre la ventana mientras se redacta: se adjuntan.
+        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let Some(path) = file.path else { continue };
+            match std::fs::read(&path) {
+                Ok(data) => compose.out.attachments.push((path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "adjunto".into()), data)),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
         if send {
             compose.sending = true;
             self.error = None;
@@ -872,6 +1192,12 @@ impl App {
                     ui.add(egui::DragValue::new(&mut account.smtp_port).range(1..=65535));
                     security(ui, "smtp-sec", &mut account.smtp_security, plain);
                 });
+                ui.end_row();
+                ui.label(self.t("Grupo"));
+                ui.add(egui::TextEdit::singleline(&mut account.group).desired_width(300.0).hint_text("CO-FI"));
+                ui.end_row();
+                ui.label(self.t("Firma"));
+                ui.add(egui::TextEdit::multiline(&mut account.signature).desired_width(300.0).desired_rows(3));
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -940,23 +1266,24 @@ impl App {
     fn load_demo(&mut self) {
         let f = |raw: &str, kind| Folder { raw: raw.into(), display: raw.into(), kind };
         let ctx = self.ctx.clone();
-        let mut office = Mailbox::open(&ctx, Account { name: "Oficina".into(), email: "oficina@ejemplo.es".into(), ..Account::default() }, String::new());
+        let mut office = Mailbox::open(&ctx, Account { name: "Oficina".into(), email: "oficina@ejemplo.es".into(), group: "EMPRESA".into(), ..Account::default() }, String::new());
         office.folders = vec![f("INBOX", FolderKind::Inbox), f("Borradores", FolderKind::Drafts), f("Enviados", FolderKind::Sent), f("Archivo", FolderKind::Archive), f("Spam", FolderKind::Junk), f("Papelera", FolderKind::Trash), f("Clientes", FolderKind::Other), f("Proveedores", FolderKind::Other)];
         office.connected = true;
-        let mut support = Mailbox::open(&ctx, Account { name: "Soporte".into(), email: "soporte@ejemplo.es".into(), ..Account::default() }, String::new());
+        let mut support = Mailbox::open(&ctx, Account { name: "Soporte".into(), email: "soporte@ejemplo.es".into(), group: "EMPRESA".into(), ..Account::default() }, String::new());
         support.folders = vec![f("INBOX", FolderKind::Inbox), f("Enviados", FolderKind::Sent), f("Papelera", FolderKind::Trash), f("Averías", FolderKind::Other)];
         support.connected = true;
         self.boxes = vec![office, support];
         self.current = Some((0, "INBOX".into()));
         self.demo_messages(0, "INBOX");
         self.selected = Some(8);
+        self.selected_folder = "INBOX".into();
         self.demo_body(8);
     }
 
     fn demo_messages(&mut self, account: usize, folder: &str) {
         let now = chrono::Local::now().timestamp();
         let own = self.boxes.get(account).map(|b| b.account.email.clone()).unwrap_or_default();
-        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, from_name: name.into(), from_addr: addr.into(), to: own.clone(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false };
+        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, folder: folder.to_string(), from_name: name.into(), from_addr: addr.into(), to: own.clone(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false };
         self.messages = if folder != "INBOX" {
             Vec::new()
         } else if account == 0 {
@@ -1015,6 +1342,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         let mut actions = Vec::new();
+        // Supr elimina el mensaje seleccionado, salvo que se esté escribiendo en algún campo.
+        if self.compose.is_none() && self.account_dialog.is_none() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            actions.push(Action::Delete);
+        }
         self.title_bar(ctx);
         self.ribbon(ctx, &mut actions);
         self.status_bar(ctx);
@@ -1062,6 +1393,10 @@ fn check(args: &[String]) -> i32 {
                 }
                 inbox = folders.iter().find(|f| f.kind == FolderKind::Inbox).map(|f| f.raw.clone());
                 let Some(folder) = inbox.clone() else { return 1 };
+                // Un sexto argumento es un texto que buscar en el servidor antes de seguir.
+                if let Some(query) = rest.get(1) {
+                    let _ = tx.send(Cmd::Search(query.clone()));
+                }
                 let _ = tx.send(Cmd::OpenFolder(folder));
             }
             Event::Messages(folder, list) => {
@@ -1088,10 +1423,17 @@ fn check(args: &[String]) -> i32 {
                 let _ = tx.send(Cmd::SetSeen(folder.clone(), body.uid, false));
                 let _ = tx.send(Cmd::OpenFolder(folder));
             }
-            Event::Deleted(uid) => {
+            Event::Deleted(_, uid) => {
                 println!("eliminado uid {uid}");
                 let Some(folder) = inbox.clone() else { return 1 };
                 let _ = tx.send(Cmd::OpenFolder(folder));
+            }
+            Event::SearchProgress(done, total) => println!("buscando: carpeta {done} de {total}"),
+            Event::SearchResults(query, list) => {
+                println!("búsqueda «{query}»: {} resultados", list.len());
+                for h in list.iter().take(5) {
+                    println!("  {} | uid {} | {}", h.folder, h.uid, h.subject);
+                }
             }
             Event::Sent => {}
             Event::Error(e) => {

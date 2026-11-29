@@ -27,6 +27,12 @@ pub struct Account {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_security: Security,
+    /// Grupo bajo el que aparece la cuenta en el panel (por ejemplo, la empresa). Vacío: suelta.
+    #[serde(default)]
+    pub group: String,
+    /// Firma que se añade a los mensajes nuevos de esta cuenta.
+    #[serde(default)]
+    pub signature: String,
 }
 
 impl Default for Account {
@@ -41,6 +47,8 @@ impl Default for Account {
             smtp_host: String::new(),
             smtp_port: 465,
             smtp_security: Security::Tls,
+            group: String::new(),
+            signature: String::new(),
         }
     }
 }
@@ -100,6 +108,24 @@ impl Config {
     }
 }
 
+fn contacts_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join(APP_NAME).join("contactos.json"))
+}
+
+/// Direcciones vistas en los correos, para proponerlas al escribir destinatarios.
+pub fn load_contacts() -> Vec<String> {
+    contacts_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_contacts(contacts: &[String]) {
+    if let (Some(path), Ok(json)) = (contacts_path(), serde_json::to_vec(contacts)) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    }
+}
+
 /// La contraseña vive en el Administrador de credenciales de Windows. En otros sistemas solo en memoria.
 pub fn load_password(_email: &str) -> Option<String> {
     #[cfg(windows)]
@@ -146,6 +172,8 @@ pub struct Folder {
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     pub uid: u32,
+    /// La carpeta del servidor donde está; con ella y el `uid` se identifica el mensaje.
+    pub folder: String,
     pub from_name: String,
     pub from_addr: String,
     pub to: String,
@@ -165,6 +193,8 @@ pub struct Attachment {
 pub struct Body {
     pub uid: u32,
     pub text: String,
+    /// El HTML original, si el mensaje lo trae; se usa para verlo en el navegador.
+    pub html: Option<String>,
     pub to: String,
     pub cc: String,
     pub reply_to: String,
@@ -177,6 +207,7 @@ pub struct Body {
 pub struct Outgoing {
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,
@@ -190,6 +221,8 @@ pub enum Cmd {
     FetchBody(String, u32),
     SetSeen(String, u32, bool),
     Delete(String, u32),
+    /// Busca el texto en todas las carpetas de la cuenta, en el servidor.
+    Search(String),
     Send(Box<Outgoing>),
 }
 
@@ -198,7 +231,10 @@ pub enum Event {
     Connected(Vec<Folder>),
     Messages(String, Vec<Header>),
     Body(Box<Body>),
-    Deleted(u32),
+    Deleted(String, u32),
+    /// Carpetas ya buscadas y total.
+    SearchProgress(usize, usize),
+    SearchResults(String, Vec<Header>),
     Sent,
     Error(String),
 }

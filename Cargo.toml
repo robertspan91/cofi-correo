@@ -1,6 +1,6 @@
 [package]
 name = "cofi-correo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "COFI Correo: cliente de correo IMAP/SMTP de la suite ofimática de COFI"
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,8 @@ dirs = "5"
 rfd = "0.15"
 base64 = "0.22"
 chrono = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+open = "5"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

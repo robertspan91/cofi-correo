@@ -10,6 +10,8 @@ use std::time::Duration;
 
 /// Cuántos mensajes recientes se listan por carpeta.
 const PAGE: u32 = 200;
+/// Cuántos resultados de una búsqueda en el servidor se traen por carpeta.
+const SEARCH_PER_FOLDER: usize = 50;
 
 pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
@@ -74,10 +76,12 @@ struct Conn<T: Read + Write> {
     selected: Option<String>,
     trash: Option<String>,
     sent: Option<String>,
+    all: Vec<String>,
 }
 
 impl<T: Read + Write> Conn<T> {
     fn select(&mut self, folder: &str) -> Result<u32, String> {
+        self.selected = None;
         let mailbox = self.session.select(folder).map_err(err)?;
         self.selected = Some(folder.to_string());
         Ok(mailbox.exists)
@@ -106,6 +110,7 @@ impl<T: Read + Write> Conn<T> {
         out.sort_by_key(|f| (kind_order(f.kind), f.display.to_lowercase()));
         self.trash = out.iter().find(|f| f.kind == FolderKind::Trash).map(|f| f.raw.clone());
         self.sent = out.iter().find(|f| f.kind == FolderKind::Sent).map(|f| f.raw.clone());
+        self.all = out.iter().map(|f| f.raw.clone()).collect();
         Ok(out)
     }
 
@@ -116,15 +121,42 @@ impl<T: Read + Write> Conn<T> {
         }
         let first = exists.saturating_sub(PAGE - 1).max(1);
         let fetched = self.session.fetch(format!("{first}:{exists}"), "(UID FLAGS BODY.PEEK[HEADER])").map_err(err)?;
+        let mut out: Vec<Header> = fetched.iter().filter_map(|f| to_header(f, folder)).collect();
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.uid.cmp(&a.uid)));
+        Ok(out)
+    }
+
+    /// Busca `query` en el servidor, carpeta por carpeta, avisando del avance. Una carpeta que falla
+    /// se salta: la búsqueda da lo que encuentra en las demás.
+    fn search(&mut self, query: &str, send: &dyn Fn(Event)) -> Result<Vec<Header>, String> {
+        let folders = self.all.clone();
+        let quoted = query.replace('\\', "\\\\").replace('"', "\\\"");
         let mut out = Vec::new();
-        for f in fetched.iter() {
-            let Some(uid) = f.uid else { continue };
-            let mut h = f.header().map(parse_header).unwrap_or_default();
-            h.uid = uid;
-            h.seen = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Seen));
-            h.flagged = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Flagged));
-            out.push(h);
+        for (i, folder) in folders.iter().enumerate() {
+            send(Event::SearchProgress(i, folders.len()));
+            if self.select(folder).is_err() {
+                continue;
+            }
+            let found = match self.session.uid_search(format!("CHARSET UTF-8 TEXT \"{quoted}\"")) {
+                Ok(found) => found,
+                // Servidores que no admiten CHARSET: con texto ASCII la búsqueda sin él da lo mismo.
+                Err(_) if query.is_ascii() => match self.session.uid_search(format!("TEXT \"{quoted}\"")) {
+                    Ok(found) => found,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            };
+            let mut uids: Vec<u32> = found.into_iter().collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(SEARCH_PER_FOLDER);
+            if uids.is_empty() {
+                continue;
+            }
+            let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            let Ok(fetched) = self.session.uid_fetch(set, "(UID FLAGS BODY.PEEK[HEADER])") else { continue };
+            out.extend(fetched.iter().filter_map(|f| to_header(f, folder)));
         }
+        send(Event::SearchProgress(folders.len(), folders.len()));
         out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.uid.cmp(&a.uid)));
         Ok(out)
     }
@@ -162,7 +194,7 @@ impl<T: Read + Write> Conn<T> {
 }
 
 fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password: &str, rx: &Receiver<Cmd>, send: &dyn Fn(Event)) -> Result<Option<Cmd>, String> {
-    let mut conn = Conn { session, selected: None, trash: None, sent: None };
+    let mut conn = Conn { session, selected: None, trash: None, sent: None, all: Vec::new() };
     send(Event::Connected(conn.folders()?));
     loop {
         let cmd = match rx.recv_timeout(Duration::from_secs(120)) {
@@ -188,7 +220,8 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
                 Ok(()) => continue,
                 Err(e) => Err(e),
             },
-            Cmd::Delete(folder, uid) => conn.delete(&folder, uid).map(|()| Event::Deleted(uid)),
+            Cmd::Delete(folder, uid) => conn.delete(&folder, uid).map(|()| Event::Deleted(folder, uid)),
+            Cmd::Search(query) => conn.search(&query, send).map(|list| Event::SearchResults(query, list)),
             Cmd::Send(out) => send_mail(account, password, &out).map(|bytes| {
                 // Copia en Enviados. Si falla, el correo ya salió: no se trata como error de envío.
                 if let Some(sent) = conn.sent.clone() {
@@ -202,6 +235,33 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
             Err(e) => send(Event::Error(e)),
         }
     }
+}
+
+fn to_header(f: &imap::types::Fetch, folder: &str) -> Option<Header> {
+    let mut h = f.header().map(parse_header).unwrap_or_default();
+    h.uid = f.uid?;
+    h.folder = folder.to_string();
+    h.seen = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Seen));
+    h.flagged = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Flagged));
+    Some(h)
+}
+
+/// Quita los caracteres invisibles con que los boletines rellenan el texto (se verían como cuadros)
+/// y deja como mucho una línea en blanco seguida.
+pub fn clean_text(text: &str) -> String {
+    let filler = |c: char| matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}');
+    let mut out = String::with_capacity(text.len());
+    let mut blank = 0;
+    for line in text.replace("\r\n", "\n").lines() {
+        let line: String = line.chars().filter(|c| !filler(*c)).map(|c| if c == '\u{00A0}' { ' ' } else { c }).collect();
+        let line = line.trim_end();
+        blank = if line.trim().is_empty() { blank + 1 } else { 0 };
+        if blank <= 1 {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
 }
 
 fn kind_order(kind: FolderKind) -> u8 {
@@ -307,6 +367,7 @@ pub fn parse_header(raw: &[u8]) -> Header {
     let from = addr_list(&get("From")).into_iter().next().unwrap_or_default();
     Header {
         uid: 0,
+        folder: String::new(),
         from_name: if from.0.is_empty() { from.1.clone() } else { from.0 },
         from_addr: from.1,
         to: join_addrs(&get("To")),
@@ -342,6 +403,7 @@ pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
     let get = |name: &str| mail.headers.get_first_value(name).unwrap_or_default();
     let (mut plain, mut html, mut attachments) = (None, None, Vec::new());
     collect_parts(&mail, &mut plain, &mut html, &mut attachments);
+    let html_source = html.clone().filter(|h| !h.trim().is_empty());
     let text = match (plain, html) {
         (Some(p), _) if !p.trim().is_empty() => p,
         (_, Some(h)) => html2text::from_read(h.as_bytes(), 100),
@@ -350,7 +412,8 @@ pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
     };
     Ok(Body {
         uid: 0,
-        text: text.replace("\r\n", "\n"),
+        text: clean_text(&text),
+        html: html_source,
         to: join_addrs(&get("To")),
         cc: join_addrs(&get("Cc")),
         reply_to: join_addrs(&get("Reply-To")),
@@ -383,6 +446,9 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
     }
     for m in mailboxes(&out.cc)? {
         builder = builder.cc(m);
+    }
+    for m in mailboxes(&out.bcc)? {
+        builder = builder.bcc(m);
     }
     if !out.in_reply_to.is_empty() {
         builder = builder.in_reply_to(out.in_reply_to.clone());
@@ -463,6 +529,21 @@ mod tests {
         let account = Account { email: "oficina@example.com".into(), ..Account::default() };
         assert!(build_message(&account, &Outgoing::default()).is_err());
         assert!(build_message(&account, &Outgoing { to: "no-es-correo".into(), ..Outgoing::default() }).is_err());
+    }
+
+    #[test]
+    fn invisible_filler_and_runs_of_blank_lines_are_removed_from_the_text() {
+        let cleaned = clean_text("Hola\u{034F}\u{200C}\u{00AD} mundo\r\n\u{200B}\u{200B}\r\n\r\n\r\nPrecios\u{00A0}bajos  \r\n");
+        assert_eq!(cleaned, "Hola mundo\n\nPrecios bajos");
+    }
+
+    #[test]
+    fn a_blind_copy_goes_in_the_envelope_but_not_in_the_headers() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        let out = Outgoing { to: "a@example.com".into(), bcc: "oculto@example.com".into(), body: "hola".into(), ..Outgoing::default() };
+        let message = build_message(&account, &out).expect("builds");
+        assert!(message.envelope().to().iter().any(|a| a.to_string() == "oculto@example.com"));
+        assert!(!String::from_utf8_lossy(&message.formatted()).contains("oculto@example.com"));
     }
 
     #[test]

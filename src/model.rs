@@ -220,6 +220,8 @@ pub enum Cmd {
     OpenFolder(String),
     FetchBody(String, u32),
     SetSeen(String, u32, bool),
+    /// Marca varios mensajes de una carpeta como leídos o no leídos de una vez.
+    SeenMany(String, Vec<u32>, bool),
     Delete(String, u32),
     /// Busca el texto en todas las carpetas de la cuenta, en el servidor.
     /// El segundo valor se pone a `true` para anular la búsqueda: se deja antes de la siguiente carpeta.

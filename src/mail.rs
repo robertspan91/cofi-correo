@@ -213,6 +213,17 @@ impl<T: Read + Write> Conn<T> {
         Ok(())
     }
 
+    fn set_seen_many(&mut self, folder: &str, uids: &[u32], seen: bool) -> Result<(), String> {
+        self.ensure(folder)?;
+        let op = if seen { "+FLAGS (\\Seen)" } else { "-FLAGS (\\Seen)" };
+        // En tandas, para no pasar del largo de línea que admite el servidor.
+        for chunk in uids.chunks(200) {
+            let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            self.session.uid_store(set, op).map_err(err)?;
+        }
+        Ok(())
+    }
+
     /// Mueve a la papelera; dentro de la papelera (o si no hay), borra de verdad.
     fn delete(&mut self, folder: &str, uid: u32) -> Result<(), String> {
         self.ensure(folder)?;
@@ -253,6 +264,10 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
             Cmd::OpenFolder(folder) => conn.headers(&folder).map(|h| Event::Messages(folder, h)),
             Cmd::FetchBody(folder, uid) => conn.body(&folder, uid).map(|b| Event::Body(Box::new(b))),
             Cmd::SetSeen(folder, uid, seen) => match conn.set_seen(&folder, uid, seen) {
+                Ok(()) => continue,
+                Err(e) => Err(e),
+            },
+            Cmd::SeenMany(folder, uids, seen) => match conn.set_seen_many(&folder, &uids, seen) {
                 Ok(()) => continue,
                 Err(e) => Err(e),
             },

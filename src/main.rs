@@ -27,6 +27,9 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Solo no leídos" => "Unread only",
+        "seleccionados" => "selected",
+        "Marcar\nleído" => "Mark\nread",
         "Cancelar búsqueda" => "Cancel search",
         "Correo nuevo" => "New mail",
         "Grupo" => "Group",
@@ -156,6 +159,10 @@ enum Action {
     MarkUnread,
     DeleteMsg(String, u32),
     SetSeen(String, u32, bool),
+    /// Marca como leídos o no leídos los mensajes seleccionados.
+    BulkSeen(bool),
+    ToggleMarked(String, u32),
+    SetMarked(Vec<(String, u32)>),
     Move(String, u32, String),
     Search,
     CancelSearch,
@@ -190,6 +197,11 @@ struct App {
     /// Imágenes adjuntas del mensaje abierto, ya decodificadas.
     images: Vec<egui::TextureHandle>,
     images_ready: bool,
+    /// Los mensajes seleccionados (carpeta y uid); con Ctrl o Mayús se seleccionan varios.
+    marked: Vec<(String, u32)>,
+    /// Desde dónde se extiende la selección con Mayús.
+    anchor: Option<(String, u32)>,
+    only_unread: bool,
     /// Cuándo se preguntó por última vez al servidor si hay correo nuevo (segundos de la interfaz).
     last_check: f64,
     notice: Option<&'static str>,
@@ -237,6 +249,9 @@ impl App {
             search_results: false,
             images: Vec::new(),
             images_ready: false,
+            marked: Vec::new(),
+            anchor: None,
+            only_unread: false,
             last_check: 0.0,
             notice: None,
             error: None,
@@ -279,7 +294,7 @@ impl App {
     fn send(&mut self, account: usize, cmd: Cmd) {
         if let Some(mailbox) = self.boxes.get_mut(account) {
             // Marcar leído no contesta; el resto sí, y mientras tanto se muestra actividad.
-            if !matches!(cmd, Cmd::SetSeen(..) | Cmd::Unseen) {
+            if !matches!(cmd, Cmd::SetSeen(..) | Cmd::SeenMany(..) | Cmd::Unseen) {
                 mailbox.pending += 1;
             }
             let _ = mailbox.tx.send(cmd);
@@ -454,6 +469,8 @@ impl App {
                     if self.current.as_ref().is_some_and(|(account, f)| *account == i && f == &folder) {
                         self.messages = list;
                         self.search_results = false;
+                        let kept: Vec<(String, u32)> = self.marked.iter().filter(|(f, u)| self.messages.iter().any(|h| &h.folder == f && h.uid == *u)).cloned().collect();
+                        self.marked = kept;
                         if self.selected.is_some_and(|uid| !self.messages.iter().any(|h| h.uid == uid)) {
                             self.selected = None;
                             self.body = None;
@@ -533,6 +550,47 @@ impl App {
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
                 self.compose = Some(Compose { from, out, sending: false, field: 0 });
             }
+            Action::Delete if self.marked.len() > 1 || (self.selected.is_none() && !self.marked.is_empty()) => {
+                for (folder, uid) in self.marked.clone() {
+                    self.apply(Action::DeleteMsg(folder, uid), ctx);
+                }
+                self.marked.clear();
+            }
+            Action::MarkUnread if self.marked.len() > 1 || (self.selected.is_none() && !self.marked.is_empty()) => self.apply(Action::BulkSeen(false), ctx),
+            Action::BulkSeen(seen) => {
+                let Some(account) = self.current.as_ref().map(|(a, _)| *a) else { return };
+                // Sin selección múltiple, vale el mensaje abierto.
+                let mut targets = self.marked.clone();
+                if targets.is_empty() {
+                    targets.extend(self.selected.map(|uid| (self.selected_folder.clone(), uid)));
+                }
+                let mut by_folder: Vec<(String, Vec<u32>)> = Vec::new();
+                for (folder, uid) in targets {
+                    if let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid && h.folder == folder) {
+                        h.seen = seen;
+                    }
+                    match by_folder.iter_mut().find(|(f, _)| f == &folder) {
+                        Some((_, uids)) => uids.push(uid),
+                        None => by_folder.push((folder, vec![uid])),
+                    }
+                }
+                if !self.demo {
+                    for (folder, uids) in by_folder {
+                        self.send(account, Cmd::SeenMany(folder, uids, seen));
+                    }
+                }
+            }
+            Action::ToggleMarked(folder, uid) => {
+                let key = (folder, uid);
+                match self.marked.iter().position(|k| k == &key) {
+                    Some(i) => {
+                        self.marked.remove(i);
+                    }
+                    None => self.marked.push(key.clone()),
+                }
+                self.anchor = Some(key);
+            }
+            Action::SetMarked(keys) => self.marked = keys,
             Action::Delete => {
                 if let Some(uid) = self.selected {
                     let folder = self.selected_folder.clone();
@@ -634,6 +692,8 @@ impl App {
                 self.body = None;
                 self.notice = None;
                 self.search_results = false;
+                self.marked.clear();
+                self.anchor = None;
                 if self.demo {
                     self.demo_messages(account, &folder);
                 } else {
@@ -644,6 +704,8 @@ impl App {
             Action::OpenMessage(folder, uid) => {
                 self.selected = Some(uid);
                 self.selected_folder = folder.clone();
+                self.marked = vec![(folder.clone(), uid)];
+                self.anchor = Some((folder.clone(), uid));
                 self.body = None;
                 self.images_ready = false;
                 if self.demo {
@@ -723,7 +785,7 @@ impl App {
                 ui.horizontal(|ui| match self.tab {
                     Tab::Home => {
                         let has = self.selected.is_some() && self.body.is_some();
-                        let picked = self.selected.is_some();
+                        let picked = self.selected.is_some() || !self.marked.is_empty();
                         self.group(ui, "Nuevo", 76.0, |app, ui| {
                             if app.big(ui, "✉", "Nuevo\ncorreo", true, true) {
                                 actions.push(Action::Compose);
@@ -740,7 +802,10 @@ impl App {
                                 actions.push(Action::Forward);
                             }
                         });
-                        self.group(ui, "Organizar", 244.0, |app, ui| {
+                        self.group(ui, "Organizar", 328.0, |app, ui| {
+                            if app.big(ui, "✔", "Marcar\nleído", picked, false) {
+                                actions.push(Action::BulkSeen(true));
+                            }
                             if app.big(ui, "📄", "Imprimir", has, false) {
                                 actions.push(Action::Print);
                             }
@@ -910,18 +975,32 @@ impl App {
                     }
                 });
             }
+            let unread_label = self.t("Solo no leídos");
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.checkbox(&mut self.only_unread, unread_label);
+                if self.marked.len() > 1 {
+                    ui.label(RichText::new(format!("· {} {}", self.marked.len(), self.t("seleccionados"))).color(MUTED).size(12.0));
+                }
+            });
             // Los resultados del servidor ya vienen filtrados; el filtro local solo aplica a la carpeta.
             let needle = if self.search_results { String::new() } else { self.filter.trim().to_lowercase() };
-            let rows: Vec<&Header> = self.messages.iter().filter(|h| needle.is_empty() || h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle)).collect();
+            let only_unread = self.only_unread;
+            let rows: Vec<&Header> = self.messages.iter().filter(|h| !only_unread || !h.seen || self.is_selected(h)).filter(|h| needle.is_empty() || h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle)).collect();
             if rows.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| ui.label(RichText::new(self.t("No hay mensajes.")).color(MUTED)));
                 return;
             }
+            // Ctrl+A selecciona todo lo que se ve en la lista.
+            if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+                actions.push(Action::SetMarked(rows.iter().map(|h| (h.folder.clone(), h.uid)).collect()));
+            }
             egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for h in rows {
-                    let active = self.is_selected(h);
+                for (row, h) in rows.iter().copied().enumerate() {
+                    let marked = self.marked.iter().any(|(f, u)| f == &h.folder && *u == h.uid);
+                    let active = self.is_selected(h) || marked;
                     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
                     let painter = ui.painter_at(rect);
                     if active {
@@ -953,10 +1032,38 @@ impl App {
                     wide.text(egui::pos2(x, rect.top() + 45.0), Align2::LEFT_TOP, third, FontId::proportional(11.0), MUTED);
                     if strip_response.clicked() {
                         actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
-                    } else if response.clicked() && !active {
-                        actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
+                    } else if response.clicked() {
+                        // Mayús: desde el último mensaje pulsado hasta este. Ctrl: añade o quita este.
+                        let modifiers = ui.input(|i| i.modifiers);
+                        if modifiers.shift {
+                            let from = self.anchor.as_ref().and_then(|(f, u)| rows.iter().position(|x| &x.folder == f && x.uid == *u)).unwrap_or(row);
+                            let (low, high) = (from.min(row), from.max(row));
+                            actions.push(Action::SetMarked(rows[low..=high].iter().map(|x| (x.folder.clone(), x.uid)).collect()));
+                        } else if modifiers.command {
+                            actions.push(Action::ToggleMarked(h.folder.clone(), h.uid));
+                        } else if !self.is_selected(h) || self.marked.len() > 1 {
+                            actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
+                        }
                     }
                     response.context_menu(|ui| {
+                        // Con varios seleccionados, el menú actúa sobre todos ellos.
+                        if marked && self.marked.len() > 1 {
+                            let count = self.marked.len();
+                            if ui.button(format!("{} ({count})", self.t("Marcar como leído"))).clicked() {
+                                actions.push(Action::BulkSeen(true));
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("{} ({count})", self.t("Marcar como no leído"))).clicked() {
+                                actions.push(Action::BulkSeen(false));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(format!("{} ({count})", self.t("Eliminar"))).clicked() {
+                                actions.push(Action::Delete);
+                                ui.close_menu();
+                            }
+                            return;
+                        }
                         if ui.button(self.t("Abrir")).clicked() {
                             actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
                             ui.close_menu();

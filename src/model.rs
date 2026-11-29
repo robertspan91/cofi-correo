@@ -60,7 +60,11 @@ pub enum Lang {
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
-    pub account: Option<Account>,
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    /// La cuenta única de la versión 0.1; al cargar pasa a `accounts` y ya no se vuelve a escribir.
+    #[serde(default, skip_serializing)]
+    account: Option<Account>,
     #[serde(default)]
     pub lang: Lang,
 }
@@ -71,7 +75,18 @@ fn config_path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
-        config_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let bytes = config_path().and_then(|p| std::fs::read(p).ok());
+        bytes.map(|b| Self::parse(&b)).unwrap_or_default()
+    }
+
+    pub fn parse(json: &[u8]) -> Self {
+        let mut config: Config = serde_json::from_slice(json).unwrap_or_default();
+        if let Some(old) = config.account.take() {
+            if config.accounts.is_empty() {
+                config.accounts.push(old);
+            }
+        }
+        config
     }
 
     /// Guarda la configuración. La contraseña nunca se escribe aquí.
@@ -186,4 +201,30 @@ pub enum Event {
     Deleted(u32),
     Sent,
     Error(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_account_config_from_the_first_version_becomes_the_first_account() {
+        let old = br#"{"account":{"name":"Oficina","email":"oficina@example.com","user":"oficina@example.com","imap_host":"mail.example.com","imap_port":993,"imap_security":"Tls","smtp_host":"mail.example.com","smtp_port":465,"smtp_security":"Tls"},"lang":"Es"}"#;
+        let config = Config::parse(old);
+        assert_eq!(config.accounts.len(), 1);
+        assert_eq!(config.accounts[0].email, "oficina@example.com");
+        let saved = serde_json::to_vec(&config).expect("serialises");
+        let again = Config::parse(&saved);
+        assert_eq!(again.accounts, config.accounts, "saving and loading keeps the accounts");
+        assert!(!String::from_utf8_lossy(&saved).contains("\"account\""), "the old key is not written again");
+    }
+
+    #[test]
+    fn several_accounts_survive_a_save_and_load() {
+        let a = Account { email: "a@example.com".into(), ..Account::default() };
+        let b = Account { email: "b@example.com".into(), imap_port: 143, imap_security: Security::StartTls, ..Account::default() };
+        let config = Config { accounts: vec![a, b], ..Config::default() };
+        let again = Config::parse(&serde_json::to_vec(&config).expect("serialises"));
+        assert_eq!(again.accounts, config.accounts);
+    }
 }

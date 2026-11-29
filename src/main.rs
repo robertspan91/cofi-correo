@@ -22,7 +22,9 @@ fn english(es: &'static str) -> &'static str {
         "Archivo" => "File",
         "Inicio" => "Home",
         "Vista" => "View",
-        "Cuenta…" => "Account…",
+        "Añadir cuenta…" => "Add account…",
+        "Quitar cuenta" => "Remove account",
+        "Desde" => "From",
         "Salir" => "Exit",
         "Nuevo\ncorreo" => "New\nemail",
         "Responder" => "Reply",
@@ -90,8 +92,36 @@ enum Tab {
 
 #[derive(Default)]
 struct Compose {
+    /// Índice de la cuenta desde la que se envía.
+    from: usize,
     out: Outgoing,
     sending: bool,
+}
+
+/// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
+struct Mailbox {
+    account: Account,
+    password: String,
+    tx: Sender<Cmd>,
+    rx: Receiver<Event>,
+    folders: Vec<Folder>,
+    connected: bool,
+    connecting: bool,
+}
+
+impl Mailbox {
+    fn open(ctx: &egui::Context, account: Account, password: String) -> Self {
+        let (tx, worker_rx) = channel();
+        let (worker_tx, rx) = channel();
+        let wake = ctx.clone();
+        mail::spawn(worker_rx, worker_tx, move || wake.request_repaint());
+        Self { account, password, tx, rx, folders: Vec::new(), connected: false, connecting: false }
+    }
+
+    fn connect(&mut self) {
+        self.connecting = true;
+        let _ = self.tx.send(Cmd::Connect(self.account.clone(), self.password.clone()));
+    }
 }
 
 enum Action {
@@ -101,28 +131,27 @@ enum Action {
     Delete,
     MarkUnread,
     Refresh,
-    OpenFolder(String),
+    OpenFolder(usize, String),
     OpenMessage(u32),
-    Account,
+    Account(Option<usize>),
     Quit,
 }
 
 struct App {
     cfg: Config,
-    password: String,
-    tx: Sender<Cmd>,
-    rx: Receiver<Event>,
-    folders: Vec<Folder>,
-    current: Option<String>,
+    ctx: egui::Context,
+    boxes: Vec<Mailbox>,
+    /// La carpeta abierta: índice de la cuenta y nombre de la carpeta en el servidor.
+    current: Option<(usize, String)>,
     messages: Vec<Header>,
     selected: Option<u32>,
     body: Option<Body>,
-    status: &'static str,
+    notice: Option<&'static str>,
     error: Option<String>,
-    connected: bool,
     filter: String,
     compose: Option<Compose>,
-    account_dialog: Option<(Account, String)>,
+    /// La cuenta que se edita (`None`: una nueva), sus datos y la contraseña escrita.
+    account_dialog: Option<(Option<usize>, Account, String)>,
     tab: Tab,
     logo: Option<egui::TextureHandle>,
     demo: bool,
@@ -146,24 +175,17 @@ impl App {
             let size = [rgba.width() as usize, rgba.height() as usize];
             ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
         });
-        let (tx, worker_rx) = channel();
-        let (worker_tx, rx) = channel();
-        let wake = ctx.clone();
-        mail::spawn(worker_rx, worker_tx, move || wake.request_repaint());
         let cfg = if demo { Config::default() } else { Config::load() };
         let mut app = Self {
             cfg,
-            password: String::new(),
-            tx,
-            rx,
-            folders: Vec::new(),
+            ctx: ctx.clone(),
+            boxes: Vec::new(),
             current: None,
             messages: Vec::new(),
             selected: None,
             body: None,
-            status: "Sin conexión",
+            notice: None,
             error: None,
-            connected: false,
             filter: String::new(),
             compose: None,
             account_dialog: None,
@@ -174,12 +196,19 @@ impl App {
         if demo {
             app.load_demo();
         } else {
-            match app.cfg.account.clone() {
-                Some(account) if account.is_complete() => match load_password(&account.email) {
-                    Some(password) => app.connect(account, password),
-                    None => app.account_dialog = Some((account, String::new())),
-                },
-                other => app.account_dialog = Some((other.unwrap_or_default(), String::new())),
+            for (i, account) in app.cfg.accounts.clone().into_iter().enumerate() {
+                let password = load_password(&account.email).unwrap_or_default();
+                let mut mailbox = Mailbox::open(&ctx, account.clone(), password);
+                if !mailbox.password.is_empty() && account.is_complete() {
+                    mailbox.connect();
+                } else if app.account_dialog.is_none() {
+                    // Falta la contraseña (o algún dato): se pide para la primera cuenta a la que le falte.
+                    app.account_dialog = Some((Some(i), account, String::new()));
+                }
+                app.boxes.push(mailbox);
+            }
+            if app.boxes.is_empty() {
+                app.account_dialog = Some((None, Account::default(), String::new()));
             }
         }
         app
@@ -193,10 +222,26 @@ impl App {
         }
     }
 
-    fn connect(&mut self, account: Account, password: String) {
-        self.password = password.clone();
-        self.error = None;
-        let _ = self.tx.send(Cmd::Connect(account, password));
+    fn send(&self, account: usize, cmd: Cmd) {
+        if let Some(mailbox) = self.boxes.get(account) {
+            let _ = mailbox.tx.send(cmd);
+        }
+    }
+
+    fn save_accounts(&mut self) {
+        self.cfg.accounts = self.boxes.iter().map(|b| b.account.clone()).collect();
+        if !self.demo {
+            if let Err(e) = self.cfg.save() {
+                self.error = Some(e);
+            }
+        }
+    }
+
+    fn close_folder(&mut self) {
+        self.current = None;
+        self.messages.clear();
+        self.selected = None;
+        self.body = None;
     }
 
     fn folder_label(&self, folder: &Folder) -> String {
@@ -217,24 +262,38 @@ impl App {
     }
 
     fn poll(&mut self) {
-        while let Ok(event) = self.rx.try_recv() {
+        let mut events = Vec::new();
+        for (i, mailbox) in self.boxes.iter().enumerate() {
+            while let Ok(event) = mailbox.rx.try_recv() {
+                events.push((i, event));
+            }
+        }
+        for (i, event) in events {
+            let here = self.current.as_ref().is_some_and(|(account, _)| *account == i);
             match event {
                 Event::Connecting => {
-                    self.status = "Conectando…";
-                    self.connected = false;
+                    self.boxes[i].connecting = true;
+                    self.boxes[i].connected = false;
                 }
                 Event::Connected(folders) => {
-                    self.status = "Conectado";
-                    self.connected = true;
-                    let open = self.current.clone().filter(|c| folders.iter().any(|f| &f.raw == c)).or_else(|| folders.first().map(|f| f.raw.clone()));
-                    self.folders = folders;
+                    self.boxes[i].connecting = false;
+                    self.boxes[i].connected = true;
+                    // Se vuelve a abrir la carpeta que había; si no hay ninguna abierta, la primera de esta cuenta.
+                    let open = match &self.current {
+                        Some((account, folder)) if *account == i => Some(folder.clone()).filter(|f| folders.iter().any(|x| &x.raw == f)),
+                        Some(_) => None,
+                        None => folders.first().map(|f| f.raw.clone()),
+                    };
+                    self.boxes[i].folders = folders;
                     if let Some(folder) = open {
-                        self.current = Some(folder.clone());
-                        let _ = self.tx.send(Cmd::OpenFolder(folder));
+                        self.current = Some((i, folder.clone()));
+                        self.send(i, Cmd::OpenFolder(folder));
+                    } else if here {
+                        self.close_folder();
                     }
                 }
                 Event::Messages(folder, list) => {
-                    if self.current.as_deref() == Some(folder.as_str()) {
+                    if self.current.as_ref().is_some_and(|(account, f)| *account == i && f == &folder) {
                         self.messages = list;
                         if self.selected.is_some_and(|uid| !self.messages.iter().any(|h| h.uid == uid)) {
                             self.selected = None;
@@ -243,7 +302,7 @@ impl App {
                     }
                 }
                 Event::Body(body) => {
-                    if self.selected == Some(body.uid) {
+                    if here && self.selected == Some(body.uid) {
                         if let Some(h) = self.messages.iter_mut().find(|h| h.uid == body.uid) {
                             h.seen = true;
                         }
@@ -251,24 +310,24 @@ impl App {
                     }
                 }
                 Event::Deleted(uid) => {
-                    self.messages.retain(|h| h.uid != uid);
-                    if self.selected == Some(uid) {
-                        self.selected = None;
-                        self.body = None;
+                    if here {
+                        self.messages.retain(|h| h.uid != uid);
+                        if self.selected == Some(uid) {
+                            self.selected = None;
+                            self.body = None;
+                        }
                     }
                 }
                 Event::Sent => {
                     self.compose = None;
-                    self.status = "Enviado.";
+                    self.notice = Some("Enviado.");
                 }
                 Event::Error(e) => {
                     if let Some(c) = &mut self.compose {
                         c.sending = false;
                     }
-                    if !self.connected {
-                        self.status = "Sin conexión";
-                    }
-                    self.error = Some(e);
+                    self.boxes[i].connecting = false;
+                    self.error = Some(format!("{}: {e}", self.boxes[i].account.email));
                 }
             }
         }
@@ -282,10 +341,15 @@ impl App {
 
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
-            Action::Compose => self.compose = Some(Compose::default()),
+            Action::Compose => {
+                let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
+                self.notice = None;
+                self.compose = Some(Compose { from, ..Compose::default() });
+            }
             Action::Reply { all } => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
-                let own = self.cfg.account.as_ref().map(|a| a.email.to_lowercase()).unwrap_or_default();
+                let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
+                let own = self.boxes.get(from).map(|b| b.account.email.to_lowercase()).unwrap_or_default();
                 let to = if b.reply_to.is_empty() { h.from_addr.clone() } else { b.reply_to.clone() };
                 let cc = if all {
                     let others: Vec<&str> = b.to.split(", ").chain(b.cc.split(", ")).filter(|a| !a.is_empty() && a.to_lowercase() != own && !to.contains(*a)).collect();
@@ -295,61 +359,71 @@ impl App {
                 };
                 let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
                 let out = Outgoing { to, cc, subject, body: self.quote(&h, &b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
-                self.compose = Some(Compose { out, sending: false });
+                self.compose = Some(Compose { from, out, sending: false });
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
                 let out = Outgoing { subject: format!("Fwd: {}", h.subject), body: intro, attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
-                self.compose = Some(Compose { out, sending: false });
+                let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
+                self.compose = Some(Compose { from, out, sending: false });
             }
             Action::Delete => {
-                if let (Some(folder), Some(uid)) = (self.current.clone(), self.selected) {
+                if let (Some((account, folder)), Some(uid)) = (self.current.clone(), self.selected) {
                     if self.demo {
                         self.messages.retain(|h| h.uid != uid);
                         self.selected = None;
                         self.body = None;
                     } else {
-                        let _ = self.tx.send(Cmd::Delete(folder, uid));
+                        self.send(account, Cmd::Delete(folder, uid));
                     }
                 }
             }
             Action::MarkUnread => {
-                if let (Some(folder), Some(uid)) = (self.current.clone(), self.selected) {
+                if let (Some((account, folder)), Some(uid)) = (self.current.clone(), self.selected) {
                     if let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid) {
                         h.seen = false;
                     }
                     self.selected = None;
                     self.body = None;
-                    let _ = self.tx.send(Cmd::SetSeen(folder, uid, false));
+                    self.send(account, Cmd::SetSeen(folder, uid, false));
                 }
             }
             Action::Refresh => {
                 if self.demo {
                     return;
                 }
-                if !self.connected {
-                    if let Some(account) = self.cfg.account.clone() {
-                        if self.password.is_empty() {
-                            self.account_dialog = Some((account, String::new()));
+                self.error = None;
+                // Las cuentas caídas se vuelven a conectar; la carpeta abierta se vuelve a leer.
+                let mut ask = None;
+                for (i, mailbox) in self.boxes.iter_mut().enumerate() {
+                    if !mailbox.connected && !mailbox.connecting {
+                        if mailbox.password.is_empty() {
+                            ask.get_or_insert((Some(i), mailbox.account.clone(), String::new()));
                         } else {
-                            let password = self.password.clone();
-                            self.connect(account, password);
+                            mailbox.connect();
                         }
                     }
-                } else if let Some(folder) = self.current.clone() {
-                    let _ = self.tx.send(Cmd::OpenFolder(folder));
+                }
+                if self.account_dialog.is_none() {
+                    self.account_dialog = ask;
+                }
+                if let Some((account, folder)) = self.current.clone() {
+                    if self.boxes.get(account).is_some_and(|b| b.connected) {
+                        self.send(account, Cmd::OpenFolder(folder));
+                    }
                 }
             }
-            Action::OpenFolder(folder) => {
-                self.current = Some(folder.clone());
+            Action::OpenFolder(account, folder) => {
+                self.current = Some((account, folder.clone()));
                 self.selected = None;
                 self.body = None;
+                self.notice = None;
                 if self.demo {
-                    self.demo_messages(&folder);
+                    self.demo_messages(account, &folder);
                 } else {
                     self.messages.clear();
-                    let _ = self.tx.send(Cmd::OpenFolder(folder));
+                    self.send(account, Cmd::OpenFolder(folder));
                 }
             }
             Action::OpenMessage(uid) => {
@@ -357,11 +431,16 @@ impl App {
                 self.body = None;
                 if self.demo {
                     self.demo_body(uid);
-                } else if let Some(folder) = self.current.clone() {
-                    let _ = self.tx.send(Cmd::FetchBody(folder, uid));
+                } else if let Some((account, folder)) = self.current.clone() {
+                    self.send(account, Cmd::FetchBody(folder, uid));
                 }
             }
-            Action::Account => self.account_dialog = Some((self.cfg.account.clone().unwrap_or_default(), self.password.clone())),
+            Action::Account(index) => {
+                self.account_dialog = Some(match index.and_then(|i| self.boxes.get(i).map(|b| (i, b))) {
+                    Some((i, mailbox)) => (Some(i), mailbox.account.clone(), mailbox.password.clone()),
+                    None => (None, Account::default(), String::new()),
+                });
+            }
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -378,8 +457,8 @@ impl App {
                 let hint = self.t("Buscar en esta carpeta");
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(hint).desired_width(360.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(account) = &self.cfg.account {
-                        ui.label(RichText::new(&account.email).color(Color32::from_rgb(0xC9, 0xD9, 0xE2)).size(12.5));
+                    if let Some(mailbox) = self.current.as_ref().and_then(|(account, _)| self.boxes.get(*account)) {
+                        ui.label(RichText::new(&mailbox.account.email).color(Color32::from_rgb(0xC9, 0xD9, 0xE2)).size(12.5));
                     }
                 });
             });
@@ -390,10 +469,20 @@ impl App {
         egui::TopBottomPanel::top("ribbon").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.menu_button(RichText::new(self.t("Archivo")).color(ACCENT).strong(), |ui| {
-                    if ui.button(self.t("Cuenta…")).clicked() {
-                        actions.push(Action::Account);
+                    for (i, mailbox) in self.boxes.iter().enumerate() {
+                        if ui.button(format!("✉ {}", mailbox.account.email)).clicked() {
+                            actions.push(Action::Account(Some(i)));
+                            ui.close_menu();
+                        }
+                    }
+                    if !self.boxes.is_empty() {
+                        ui.separator();
+                    }
+                    if ui.add_enabled(!self.demo, egui::Button::new(self.t("Añadir cuenta…"))).clicked() {
+                        actions.push(Action::Account(None));
                         ui.close_menu();
                     }
+                    ui.separator();
                     if ui.button(self.t("Salir")).clicked() {
                         actions.push(Action::Quit);
                         ui.close_menu();
@@ -495,33 +584,48 @@ impl App {
 
     fn folders_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::SidePanel::left("folders").resizable(true).default_width(210.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 10))).show(ctx, |ui| {
-            ui.label(RichText::new(self.t("Carpetas")).size(11.0).color(MUTED).strong());
-            ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("folders").show(ui, |ui| {
-                for folder in &self.folders {
-                    let active = self.current.as_deref() == Some(folder.raw.as_str());
-                    let icon = match folder.kind {
-                        FolderKind::Inbox => "📥",
-                        FolderKind::Sent => "📤",
-                        FolderKind::Drafts => "📝",
-                        FolderKind::Trash => "🗑",
-                        FolderKind::Junk => "🚫",
-                        FolderKind::Archive => "🗄",
-                        FolderKind::Other => "📁",
-                    };
-                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                    let painter = ui.painter_at(rect);
-                    if active {
-                        painter.rect_filled(rect, 5.0, ACCENT_SOFT);
-                        painter.rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.5, ACCENT);
-                    } else if response.hovered() {
-                        painter.rect_filled(rect, 5.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
+                for (index, mailbox) in self.boxes.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(10.0);
                     }
-                    let ink = if active { NAVY } else { INK };
-                    painter.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), ink);
-                    painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, self.folder_label(folder), FontId::proportional(13.5), ink);
-                    if response.clicked() && !active {
-                        actions.push(Action::OpenFolder(folder.raw.clone()));
+                    // Cabecera de la cuenta: su dirección y un punto que dice si está conectada.
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    let dot = if mailbox.connected {
+                        Color32::from_rgb(0x2E, 0x9E, 0x5B)
+                    } else if mailbox.connecting {
+                        Color32::from_rgb(0xD9, 0xA4, 0x06)
+                    } else {
+                        Color32::from_rgb(0xB5, 0xBA, 0xBE)
+                    };
+                    painter.circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.0, dot);
+                    painter.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, &mailbox.account.email, FontId::proportional(12.5), NAVY);
+                    for folder in &mailbox.folders {
+                        let active = self.current.as_ref().is_some_and(|(account, f)| *account == index && f == &folder.raw);
+                        let icon = match folder.kind {
+                            FolderKind::Inbox => "📥",
+                            FolderKind::Sent => "📤",
+                            FolderKind::Drafts => "📝",
+                            FolderKind::Trash => "🗑",
+                            FolderKind::Junk => "🚫",
+                            FolderKind::Archive => "🗄",
+                            FolderKind::Other => "📁",
+                        };
+                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                        let painter = ui.painter_at(rect);
+                        if active {
+                            painter.rect_filled(rect, 5.0, ACCENT_SOFT);
+                            painter.rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.5, ACCENT);
+                        } else if response.hovered() {
+                            painter.rect_filled(rect, 5.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
+                        }
+                        let ink = if active { NAVY } else { INK };
+                        painter.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(14.0), ink);
+                        painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, self.folder_label(folder), FontId::proportional(13.5), ink);
+                        if response.clicked() && !active {
+                            actions.push(Action::OpenFolder(index, folder.raw.clone()));
+                        }
                     }
                 }
             });
@@ -636,7 +740,17 @@ impl App {
                     self.error = None;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = if self.demo { self.t("Modo de demostración: datos ficticios, sin conexión") } else { self.t(self.status) };
+                    let text = if self.demo {
+                        self.t("Modo de demostración: datos ficticios, sin conexión")
+                    } else if let Some(notice) = self.notice {
+                        self.t(notice)
+                    } else if self.boxes.iter().any(|b| b.connecting) {
+                        self.t("Conectando…")
+                    } else if !self.boxes.is_empty() && self.boxes.iter().all(|b| b.connected) {
+                        self.t("Conectado")
+                    } else {
+                        self.t("Sin conexión")
+                    };
                     ui.label(RichText::new(text).size(12.0).color(MUTED));
                 });
             });
@@ -649,6 +763,16 @@ impl App {
         let mut send = false;
         egui::Window::new(self.t("Mensaje nuevo")).open(&mut open).default_size([680.0, 520.0]).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("compose-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                if self.boxes.len() > 1 {
+                    ui.label(self.t("Desde"));
+                    let chosen = self.boxes.get(compose.from).map(|b| b.account.email.clone()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt("compose-from").selected_text(chosen).width(320.0).show_ui(ui, |ui| {
+                        for (i, mailbox) in self.boxes.iter().enumerate() {
+                            ui.selectable_value(&mut compose.from, i, &mailbox.account.email);
+                        }
+                    });
+                    ui.end_row();
+                }
                 ui.label(self.t("Para"));
                 ui.add(egui::TextEdit::singleline(&mut compose.out.to).desired_width(f32::INFINITY));
                 ui.end_row();
@@ -695,7 +819,8 @@ impl App {
         if send {
             compose.sending = true;
             self.error = None;
-            let _ = self.tx.send(Cmd::Send(Box::new(compose.out.clone())));
+            self.notice = None;
+            self.send(compose.from, Cmd::Send(Box::new(compose.out.clone())));
         }
         if open {
             self.compose = Some(compose);
@@ -703,10 +828,11 @@ impl App {
     }
 
     fn account_window(&mut self, ctx: &egui::Context) {
-        let Some((mut account, mut password)) = self.account_dialog.take() else { return };
+        let Some((index, mut account, mut password)) = self.account_dialog.take() else { return };
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
+        let mut remove = false;
         egui::Window::new(self.t("Cuenta de correo")).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let security = |ui: &mut egui::Ui, id: &str, value: &mut Security, plain: &str| {
                 egui::ComboBox::from_id_salt(id).selected_text(match *value {
@@ -762,37 +888,78 @@ impl App {
                 if ui.button(self.t("Cancelar")).clicked() {
                     cancel = true;
                 }
+                if index.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(RichText::new(self.t("Quitar cuenta")).color(Color32::from_rgb(0xA8, 0x2A, 0x1A))).clicked() {
+                            remove = true;
+                        }
+                    });
+                }
             });
         });
+        if let (true, Some(i)) = (remove, index) {
+            // Quitar la cuenta de este programa: no borra nada en el servidor. Su hilo termina al soltar el canal.
+            if i < self.boxes.len() {
+                self.boxes.remove(i);
+                match self.current.clone() {
+                    Some((account, _)) if account == i => self.close_folder(),
+                    Some((account, folder)) if account > i => self.current = Some((account - 1, folder)),
+                    _ => {}
+                }
+                self.compose = None;
+                self.save_accounts();
+            }
+            return;
+        }
         if save {
             if account.user.trim().is_empty() {
                 account.user = account.email.clone();
             }
-            self.cfg.account = Some(account.clone());
-            if let Err(e) = self.cfg.save().and_then(|()| store_password(&account.email, &password)) {
+            self.error = None;
+            if let Err(e) = store_password(&account.email, &password) {
                 self.error = Some(e);
             }
-            self.connect(account, password);
+            match index.filter(|i| *i < self.boxes.len()) {
+                Some(i) => {
+                    self.boxes[i].account = account;
+                    self.boxes[i].password = password;
+                    self.boxes[i].connect();
+                }
+                None => {
+                    let mut mailbox = Mailbox::open(&self.ctx, account, password);
+                    mailbox.connect();
+                    self.boxes.push(mailbox);
+                }
+            }
+            self.save_accounts();
         } else if open && !cancel {
-            self.account_dialog = Some((account, password));
+            self.account_dialog = Some((index, account, password));
         }
     }
 
     fn load_demo(&mut self) {
-        self.cfg.account = Some(Account { name: "Oficina".into(), email: "oficina@ejemplo.es".into(), ..Account::default() });
         let f = |raw: &str, kind| Folder { raw: raw.into(), display: raw.into(), kind };
-        self.folders = vec![f("INBOX", FolderKind::Inbox), f("Borradores", FolderKind::Drafts), f("Enviados", FolderKind::Sent), f("Archivo", FolderKind::Archive), f("Spam", FolderKind::Junk), f("Papelera", FolderKind::Trash), f("Clientes", FolderKind::Other), f("Proveedores", FolderKind::Other), f("Averías", FolderKind::Other)];
-        self.current = Some("INBOX".into());
-        self.connected = true;
-        self.demo_messages("INBOX");
+        let ctx = self.ctx.clone();
+        let mut office = Mailbox::open(&ctx, Account { name: "Oficina".into(), email: "oficina@ejemplo.es".into(), ..Account::default() }, String::new());
+        office.folders = vec![f("INBOX", FolderKind::Inbox), f("Borradores", FolderKind::Drafts), f("Enviados", FolderKind::Sent), f("Archivo", FolderKind::Archive), f("Spam", FolderKind::Junk), f("Papelera", FolderKind::Trash), f("Clientes", FolderKind::Other), f("Proveedores", FolderKind::Other)];
+        office.connected = true;
+        let mut support = Mailbox::open(&ctx, Account { name: "Soporte".into(), email: "soporte@ejemplo.es".into(), ..Account::default() }, String::new());
+        support.folders = vec![f("INBOX", FolderKind::Inbox), f("Enviados", FolderKind::Sent), f("Papelera", FolderKind::Trash), f("Averías", FolderKind::Other)];
+        support.connected = true;
+        self.boxes = vec![office, support];
+        self.current = Some((0, "INBOX".into()));
+        self.demo_messages(0, "INBOX");
         self.selected = Some(8);
         self.demo_body(8);
     }
 
-    fn demo_messages(&mut self, folder: &str) {
+    fn demo_messages(&mut self, account: usize, folder: &str) {
         let now = chrono::Local::now().timestamp();
-        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, from_name: name.into(), from_addr: addr.into(), to: "oficina@ejemplo.es".into(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false };
-        self.messages = if folder == "INBOX" {
+        let own = self.boxes.get(account).map(|b| b.account.email.clone()).unwrap_or_default();
+        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, from_name: name.into(), from_addr: addr.into(), to: own.clone(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false };
+        self.messages = if folder != "INBOX" {
+            Vec::new()
+        } else if account == 0 {
             vec![
                 m(8, "Lucía Gallego", "lucia@ejemplo.es", "Plano de canalizaciones · Los Pinos", 1, false),
                 m(7, "Avisos de red", "avisos@ejemplo.es", "Corte programado · nodo Norte", 2, false),
@@ -804,7 +971,7 @@ impl App {
                 m(1, "Soporte", "soporte@ejemplo.es", "Resumen semanal de incidencias", 80, true),
             ]
         } else {
-            Vec::new()
+            vec![m(21, "Marta Quiles", "marta.quiles@correo.example", "Sin conexión desde esta mañana", 2, false), m(20, "Julián Ortega", "julian@correo.example", "Cambio de router", 20, true)]
         };
     }
 

@@ -222,7 +222,8 @@ pub enum Cmd {
     SetSeen(String, u32, bool),
     Delete(String, u32),
     /// Busca el texto en todas las carpetas de la cuenta, en el servidor.
-    Search(String),
+    /// El segundo valor se pone a `true` para anular la búsqueda: se deja antes de la siguiente carpeta.
+    Search(String, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Pregunta cuántos mensajes sin leer hay en la bandeja de entrada.
     Unseen,
     /// Mueve el mensaje de una carpeta a otra.

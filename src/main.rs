@@ -27,6 +27,7 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Cancelar búsqueda" => "Cancel search",
         "Correo nuevo" => "New mail",
         "Grupo" => "Group",
         "Firma" => "Signature",
@@ -157,6 +158,7 @@ enum Action {
     SetSeen(String, u32, bool),
     Move(String, u32, String),
     Search,
+    CancelSearch,
     CloseSearch,
     Print,
     Refresh,
@@ -181,6 +183,8 @@ struct App {
     contacts: Vec<String>,
     /// Búsqueda en el servidor en curso: carpetas hechas y total.
     search: Option<(usize, usize)>,
+    /// Para anular la búsqueda en curso.
+    search_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// La lista muestra resultados del servidor en vez de la carpeta.
     search_results: bool,
     /// Imágenes adjuntas del mensaje abierto, ya decodificadas.
@@ -229,6 +233,7 @@ impl App {
             body: None,
             contacts: if demo { Vec::new() } else { load_contacts() },
             search: None,
+            search_cancel: Default::default(),
             search_results: false,
             images: Vec::new(),
             images_ready: false,
@@ -383,13 +388,14 @@ impl App {
             }
             match event {
                 Event::SearchProgress(done, total) => {
-                    if here {
+                    // Anulada: lo que siga llegando de esa búsqueda se ignora.
+                    if here && self.search.is_some() {
                         self.search = Some((done, total));
                     }
                 }
                 Event::SearchResults(query, mut list) => {
                     self.learn(&list);
-                    if here {
+                    if here && self.search.is_some() {
                         // A lo que da el servidor se suma lo que ya casaba en la carpeta abierta, sin repetir.
                         let needle = query.to_lowercase();
                         if !self.search_results {
@@ -574,7 +580,13 @@ impl App {
                 if let (false, Some(account)) = (query.is_empty() || self.demo || self.search.is_some(), account) {
                     self.search = Some((0, 0));
                     self.error = None;
-                    self.send(account, Cmd::Search(query));
+                    self.search_cancel = Default::default();
+                    self.send(account, Cmd::Search(query, self.search_cancel.clone()));
+                }
+            }
+            Action::CancelSearch => {
+                if self.search.take().is_some() {
+                    self.search_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             Action::CloseSearch => {
@@ -873,14 +885,19 @@ impl App {
                 egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.label(RichText::new(self.t("Buscando en el servidor…")).size(12.0).color(MUTED));
                     let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-                    ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total}")).animate(true));
+                    ui.horizontal(|ui| {
+                        if ui.small_button(format!("× {}", self.t("Cancelar búsqueda"))).clicked() {
+                            actions.push(Action::CancelSearch);
+                        }
+                        ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total}")).animate(true));
+                    });
                 });
             } else if self.search_results {
                 egui::Frame::new().fill(ACCENT_SOFT).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{}: {}", self.t("Resultados del servidor"), self.messages.len())).color(NAVY));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button(format!("✕ {}", self.t("Cerrar"))).clicked() {
+                            if ui.small_button(format!("× {}", self.t("Cerrar"))).clicked() {
                                 actions.push(Action::CloseSearch);
                             }
                         });
@@ -1050,7 +1067,7 @@ impl App {
                 if let Some(error) = &self.error {
                     ui.separator();
                     ui.label(RichText::new(format!("⚠ {error}")).size(12.0).color(Color32::from_rgb(0xA8, 0x2A, 0x1A)));
-                    dismiss = ui.small_button("✕").clicked();
+                    dismiss = ui.small_button("×").clicked();
                 }
                 if dismiss {
                     self.error = None;
@@ -1165,7 +1182,7 @@ impl App {
                 }
                 let mut remove = None;
                 for (i, (name, data)) in compose.out.attachments.iter().enumerate() {
-                    if ui.button(format!("📎 {name} ({}) ✕", human_size(data.len()))).clicked() {
+                    if ui.button(format!("📎 {name} ({}) ×", human_size(data.len()))).clicked() {
                         remove = Some(i);
                     }
                 }
@@ -1470,7 +1487,7 @@ fn check(args: &[String]) -> i32 {
                 let Some(folder) = inbox.clone() else { return 1 };
                 // Un sexto argumento es un texto que buscar en el servidor antes de seguir.
                 if let Some(query) = rest.get(1) {
-                    let _ = tx.send(Cmd::Search(query.clone()));
+                    let _ = tx.send(Cmd::Search(query.clone(), Default::default()));
                 }
                 let _ = tx.send(Cmd::OpenFolder(folder));
             }

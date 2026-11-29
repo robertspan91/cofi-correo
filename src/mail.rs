@@ -128,12 +128,15 @@ impl<T: Read + Write> Conn<T> {
 
     /// Busca `query` en el servidor, carpeta por carpeta, avisando del avance. Una carpeta que falla
     /// se salta: la búsqueda da lo que encuentra en las demás.
-    fn search(&mut self, query: &str, send: &dyn Fn(Event)) -> Result<Vec<Header>, String> {
+    fn search(&mut self, query: &str, cancel: &std::sync::atomic::AtomicBool, send: &dyn Fn(Event)) -> Result<Vec<Header>, String> {
         let folders = self.all.clone();
         let quoted = query.replace('\\', "\\\\").replace('"', "\\\"");
         let mut out = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for (i, folder) in folders.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(out);
+            }
             send(Event::SearchProgress(i, folders.len()));
             if let Err(e) = self.select(folder) {
                 failed.push(format!("{} ({e})", decode_mutf7(folder)));
@@ -260,7 +263,7 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
                 // Es una consulta periódica: si falla, se calla y se repite en la siguiente vuelta.
                 Err(_) => continue,
             },
-            Cmd::Search(query) => conn.search(&query, send).map(|list| Event::SearchResults(query, list)),
+            Cmd::Search(query, cancel) => conn.search(&query, &cancel, send).map(|list| Event::SearchResults(query, list)),
             Cmd::Send(out) => send_mail(account, password, &out).map(|bytes| {
                 // Copia en Enviados. Si falla, el correo ya salió: no se trata como error de envío.
                 if let Some(sent) = conn.sent.clone() {

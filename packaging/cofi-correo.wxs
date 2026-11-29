@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Instalador por usuario de COFI Correo (no pide permisos de administrador). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="COFI Correo" Manufacturer="COFI Telecomunicaciones SL" Version="$(var.Version)" UpgradeCode="5D596ABA-4F02-4297-9515-2C4F8317EC6E" Scope="perUser" Language="3082" Codepage="1252">
+    <SummaryInformation Description="COFI Correo" Manufacturer="COFI Telecomunicaciones SL" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Ya hay instalada una versión más reciente de COFI Correo." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="assets\cofi-correo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="CofiDir" Name="COFI">
+          <Directory Id="INSTALLFOLDER" Name="COFI Correo" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="COFI Correo" Level="1">
+      <Component Id="AppExe" Directory="INSTALLFOLDER" Guid="5CB4D61E-E660-436C-A9EC-D6FD5F4443A8">
+        <File Id="CofiCorreoExe" Source="$(var.Bin)\cofi-correo.exe" />
+        <RegistryValue Root="HKCU" Key="Software\COFI\COFI Correo" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="COFI Correo" Description="COFI Correo" Target="[#CofiCorreoExe]" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="COFI Correo" Description="COFI Correo" Target="[#CofiCorreoExe]" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveCofiDir" Directory="CofiDir" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

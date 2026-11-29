@@ -1,0 +1,475 @@
+//! El hilo de correo: habla IMAP y SMTP y devuelve eventos a la interfaz. Nunca bloquea la ventana.
+
+use crate::model::*;
+use base64::Engine as _;
+use mailparse::MailHeaderMap as _;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+/// Cuántos mensajes recientes se listan por carpeta.
+const PAGE: u32 = 200;
+
+pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let send = |e: Event| {
+            let _ = tx.send(e);
+            wake();
+        };
+        let mut pending: Option<Cmd> = None;
+        loop {
+            let cmd = match pending.take() {
+                Some(c) => c,
+                None => match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                },
+            };
+            let Cmd::Connect(account, password) = cmd else {
+                send(Event::Error("No hay conexión con el servidor.".into()));
+                continue;
+            };
+            send(Event::Connecting);
+            match connect_and_serve(&account, &password, &rx, &send) {
+                Ok(next) => pending = next,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+    });
+}
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+fn connect_and_serve(account: &Account, password: &str, rx: &Receiver<Cmd>, send: &dyn Fn(Event)) -> Result<Option<Cmd>, String> {
+    let host = account.imap_host.trim();
+    let addr = (host, account.imap_port);
+    match account.imap_security {
+        Security::Tls => {
+            let tls = native_tls::TlsConnector::new().map_err(err)?;
+            let client = imap::connect(addr, host, &tls).map_err(err)?;
+            let session = client.login(account.user.trim(), password).map_err(|e| err(e.0))?;
+            serve(session, account, password, rx, send)
+        }
+        Security::StartTls => {
+            let tls = native_tls::TlsConnector::new().map_err(err)?;
+            let client = imap::connect_starttls(addr, host, &tls).map_err(err)?;
+            let session = client.login(account.user.trim(), password).map_err(|e| err(e.0))?;
+            serve(session, account, password, rx, send)
+        }
+        Security::None => {
+            let stream = TcpStream::connect(addr).map_err(err)?;
+            let mut client = imap::Client::new(stream);
+            client.read_greeting().map_err(err)?;
+            let session = client.login(account.user.trim(), password).map_err(|e| err(e.0))?;
+            serve(session, account, password, rx, send)
+        }
+    }
+}
+
+struct Conn<T: Read + Write> {
+    session: imap::Session<T>,
+    selected: Option<String>,
+    trash: Option<String>,
+    sent: Option<String>,
+}
+
+impl<T: Read + Write> Conn<T> {
+    fn select(&mut self, folder: &str) -> Result<u32, String> {
+        let mailbox = self.session.select(folder).map_err(err)?;
+        self.selected = Some(folder.to_string());
+        Ok(mailbox.exists)
+    }
+
+    fn ensure(&mut self, folder: &str) -> Result<(), String> {
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        Ok(())
+    }
+
+    fn folders(&mut self) -> Result<Vec<Folder>, String> {
+        let names = self.session.list(Some(""), Some("*")).map_err(err)?;
+        let mut out = Vec::new();
+        for name in names.iter() {
+            let attrs: Vec<String> = name.attributes().iter().map(|a| format!("{a:?}").to_lowercase()).collect();
+            if attrs.iter().any(|a| a.contains("noselect")) {
+                continue;
+            }
+            let raw = name.name().to_string();
+            let display = decode_mutf7(&raw);
+            let kind = folder_kind(&raw, &display, &attrs);
+            out.push(Folder { raw, display, kind });
+        }
+        out.sort_by_key(|f| (kind_order(f.kind), f.display.to_lowercase()));
+        self.trash = out.iter().find(|f| f.kind == FolderKind::Trash).map(|f| f.raw.clone());
+        self.sent = out.iter().find(|f| f.kind == FolderKind::Sent).map(|f| f.raw.clone());
+        Ok(out)
+    }
+
+    fn headers(&mut self, folder: &str) -> Result<Vec<Header>, String> {
+        let exists = self.select(folder)?;
+        if exists == 0 {
+            return Ok(Vec::new());
+        }
+        let first = exists.saturating_sub(PAGE - 1).max(1);
+        let fetched = self.session.fetch(format!("{first}:{exists}"), "(UID FLAGS BODY.PEEK[HEADER])").map_err(err)?;
+        let mut out = Vec::new();
+        for f in fetched.iter() {
+            let Some(uid) = f.uid else { continue };
+            let mut h = f.header().map(parse_header).unwrap_or_default();
+            h.uid = uid;
+            h.seen = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Seen));
+            h.flagged = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Flagged));
+            out.push(h);
+        }
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.uid.cmp(&a.uid)));
+        Ok(out)
+    }
+
+    fn body(&mut self, folder: &str, uid: u32) -> Result<Body, String> {
+        self.ensure(folder)?;
+        let fetched = self.session.uid_fetch(uid.to_string(), "BODY[]").map_err(err)?;
+        let raw = fetched.iter().find_map(|f| f.body()).ok_or("El servidor no devolvió el mensaje.")?;
+        let mut body = parse_body(raw)?;
+        body.uid = uid;
+        Ok(body)
+    }
+
+    fn set_seen(&mut self, folder: &str, uid: u32, seen: bool) -> Result<(), String> {
+        self.ensure(folder)?;
+        let op = if seen { "+FLAGS (\\Seen)" } else { "-FLAGS (\\Seen)" };
+        self.session.uid_store(uid.to_string(), op).map_err(err)?;
+        Ok(())
+    }
+
+    /// Mueve a la papelera; dentro de la papelera (o si no hay), borra de verdad.
+    fn delete(&mut self, folder: &str, uid: u32) -> Result<(), String> {
+        self.ensure(folder)?;
+        let uid = uid.to_string();
+        if let Some(trash) = self.trash.clone().filter(|t| t != folder) {
+            if self.session.uid_mv(&uid, &trash).is_ok() {
+                return Ok(());
+            }
+            self.session.uid_copy(&uid, &trash).map_err(err)?;
+        }
+        self.session.uid_store(&uid, "+FLAGS (\\Deleted)").map_err(err)?;
+        self.session.expunge().map_err(err)?;
+        Ok(())
+    }
+}
+
+fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password: &str, rx: &Receiver<Cmd>, send: &dyn Fn(Event)) -> Result<Option<Cmd>, String> {
+    let mut conn = Conn { session, selected: None, trash: None, sent: None };
+    send(Event::Connected(conn.folders()?));
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(c) => c,
+            Err(RecvTimeoutError::Timeout) => {
+                // Mantiene viva la sesión; si el servidor la cerró, se avisa y se sale.
+                conn.session.noop().map_err(|e| format!("Se perdió la conexión: {e}"))?;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = conn.session.logout();
+                return Ok(None);
+            }
+        };
+        let result = match cmd {
+            Cmd::Connect(..) => {
+                let _ = conn.session.logout();
+                return Ok(Some(cmd));
+            }
+            Cmd::OpenFolder(folder) => conn.headers(&folder).map(|h| Event::Messages(folder, h)),
+            Cmd::FetchBody(folder, uid) => conn.body(&folder, uid).map(|b| Event::Body(Box::new(b))),
+            Cmd::SetSeen(folder, uid, seen) => match conn.set_seen(&folder, uid, seen) {
+                Ok(()) => continue,
+                Err(e) => Err(e),
+            },
+            Cmd::Delete(folder, uid) => conn.delete(&folder, uid).map(|()| Event::Deleted(uid)),
+            Cmd::Send(out) => send_mail(account, password, &out).map(|bytes| {
+                // Copia en Enviados. Si falla, el correo ya salió: no se trata como error de envío.
+                if let Some(sent) = conn.sent.clone() {
+                    let _ = conn.session.append_with_flags(&sent, &bytes, &[imap::types::Flag::Seen]);
+                }
+                Event::Sent
+            }),
+        };
+        match result {
+            Ok(event) => send(event),
+            Err(e) => send(Event::Error(e)),
+        }
+    }
+}
+
+fn kind_order(kind: FolderKind) -> u8 {
+    match kind {
+        FolderKind::Inbox => 0,
+        FolderKind::Drafts => 1,
+        FolderKind::Sent => 2,
+        FolderKind::Archive => 3,
+        FolderKind::Junk => 4,
+        FolderKind::Trash => 5,
+        FolderKind::Other => 6,
+    }
+}
+
+pub fn folder_kind(raw: &str, display: &str, attrs: &[String]) -> FolderKind {
+    let has = |needle: &str| attrs.iter().any(|a| a.contains(needle));
+    if raw.eq_ignore_ascii_case("INBOX") {
+        return FolderKind::Inbox;
+    }
+    if has("sent") {
+        return FolderKind::Sent;
+    }
+    if has("trash") {
+        return FolderKind::Trash;
+    }
+    if has("drafts") {
+        return FolderKind::Drafts;
+    }
+    if has("junk") {
+        return FolderKind::Junk;
+    }
+    if has("archive") {
+        return FolderKind::Archive;
+    }
+    // Sin atributos de uso especial: se deduce del último tramo del nombre.
+    let leaf = display.rsplit(['/', '.']).next().unwrap_or(display).to_lowercase();
+    match leaf.as_str() {
+        "sent" | "sent items" | "sent messages" | "enviados" | "elementos enviados" => FolderKind::Sent,
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "papelera" | "elementos eliminados" => FolderKind::Trash,
+        "drafts" | "borradores" => FolderKind::Drafts,
+        "junk" | "spam" | "correo no deseado" => FolderKind::Junk,
+        "archive" | "archivo" | "archivados" => FolderKind::Archive,
+        _ => FolderKind::Other,
+    }
+}
+
+/// Nombres de carpeta IMAP: UTF-7 modificado (RFC 3501, 5.1.3).
+pub fn decode_mutf7(input: &str) -> String {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('-') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let chunk = &after[..end];
+        if chunk.is_empty() {
+            out.push('&');
+        } else {
+            let b64 = chunk.replace(',', "/");
+            match base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64) {
+                Ok(bytes) => {
+                    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    out.push_str(&String::from_utf16_lossy(&units));
+                }
+                Err(_) => out.push_str(&rest[start..start + end + 2]),
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn addr_list(value: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(list) = mailparse::addrparse(value) {
+        for a in list.iter() {
+            match a {
+                mailparse::MailAddr::Single(s) => out.push((s.display_name.clone().unwrap_or_default(), s.addr.clone())),
+                mailparse::MailAddr::Group(g) => {
+                    for s in &g.addrs {
+                        out.push((s.display_name.clone().unwrap_or_default(), s.addr.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn join_addrs(value: &str) -> String {
+    addr_list(value).into_iter().map(|(_, addr)| addr).collect::<Vec<_>>().join(", ")
+}
+
+pub fn parse_header(raw: &[u8]) -> Header {
+    let Ok((headers, _)) = mailparse::parse_headers(raw) else {
+        return Header::default();
+    };
+    let get = |name: &str| headers.get_first_value(name).unwrap_or_default();
+    let from = addr_list(&get("From")).into_iter().next().unwrap_or_default();
+    Header {
+        uid: 0,
+        from_name: if from.0.is_empty() { from.1.clone() } else { from.0 },
+        from_addr: from.1,
+        to: join_addrs(&get("To")),
+        subject: get("Subject"),
+        timestamp: mailparse::dateparse(&get("Date")).unwrap_or(0),
+        seen: false,
+        flagged: false,
+    }
+}
+
+fn collect_parts(part: &mailparse::ParsedMail, plain: &mut Option<String>, html: &mut Option<String>, attachments: &mut Vec<Attachment>) {
+    let disposition = part.get_content_disposition();
+    let filename = disposition.params.get("filename").cloned().or_else(|| part.ctype.params.get("name").cloned());
+    let is_attachment = matches!(disposition.disposition, mailparse::DispositionType::Attachment);
+    let mime = part.ctype.mimetype.to_lowercase();
+    if mime.starts_with("multipart/") {
+        for sub in &part.subparts {
+            collect_parts(sub, plain, html, attachments);
+        }
+    } else if is_attachment || (filename.is_some() && !mime.starts_with("text/")) {
+        if let Ok(data) = part.get_body_raw() {
+            attachments.push(Attachment { name: filename.unwrap_or_else(|| "adjunto".into()), data });
+        }
+    } else if mime == "text/plain" && plain.is_none() {
+        *plain = part.get_body().ok();
+    } else if mime == "text/html" && html.is_none() {
+        *html = part.get_body().ok();
+    }
+}
+
+pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
+    let mail = mailparse::parse_mail(raw).map_err(err)?;
+    let get = |name: &str| mail.headers.get_first_value(name).unwrap_or_default();
+    let (mut plain, mut html, mut attachments) = (None, None, Vec::new());
+    collect_parts(&mail, &mut plain, &mut html, &mut attachments);
+    let text = match (plain, html) {
+        (Some(p), _) if !p.trim().is_empty() => p,
+        (_, Some(h)) => html2text::from_read(h.as_bytes(), 100),
+        (Some(p), None) => p,
+        (None, None) => String::new(),
+    };
+    Ok(Body {
+        uid: 0,
+        text: text.replace("\r\n", "\n"),
+        to: join_addrs(&get("To")),
+        cc: join_addrs(&get("Cc")),
+        reply_to: join_addrs(&get("Reply-To")),
+        message_id: get("Message-ID"),
+        references: get("References"),
+        attachments,
+    })
+}
+
+fn mailboxes(list: &str) -> Result<Vec<lettre::message::Mailbox>, String> {
+    list.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<lettre::message::Mailbox>().map_err(|_| format!("Dirección no válida: {s}")))
+        .collect()
+}
+
+/// Construye el mensaje tal como saldrá por SMTP.
+pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Message, String> {
+    use lettre::message::{header::ContentType, Attachment as Part, Mailbox, MultiPart, SinglePart};
+    let from_addr = account.email.trim().parse::<lettre::Address>().map_err(|_| "La dirección de la cuenta no es válida.".to_string())?;
+    let name = Some(account.name.trim().to_string()).filter(|n| !n.is_empty());
+    let to = mailboxes(&out.to)?;
+    if to.is_empty() {
+        return Err("Falta el destinatario.".into());
+    }
+    let mut builder = lettre::Message::builder().from(Mailbox::new(name, from_addr)).subject(out.subject.clone());
+    for m in to {
+        builder = builder.to(m);
+    }
+    for m in mailboxes(&out.cc)? {
+        builder = builder.cc(m);
+    }
+    if !out.in_reply_to.is_empty() {
+        builder = builder.in_reply_to(out.in_reply_to.clone());
+        let refs = if out.references.is_empty() { out.in_reply_to.clone() } else { format!("{} {}", out.references, out.in_reply_to) };
+        builder = builder.references(refs);
+    }
+    if out.attachments.is_empty() {
+        return builder.header(ContentType::TEXT_PLAIN).body(out.body.clone()).map_err(err);
+    }
+    let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone()));
+    let octet = ContentType::parse("application/octet-stream").map_err(err)?;
+    for (name, data) in &out.attachments {
+        parts = parts.singlepart(Part::new(name.clone()).body(data.clone(), octet.clone()));
+    }
+    builder.multipart(parts).map_err(err)
+}
+
+pub fn send_mail(account: &Account, password: &str, out: &Outgoing) -> Result<Vec<u8>, String> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{SmtpTransport, Transport as _};
+    let message = build_message(account, out)?;
+    let host = account.smtp_host.trim();
+    let credentials = Credentials::new(account.user.trim().to_string(), password.to_string());
+    let mailer = match account.smtp_security {
+        Security::Tls => SmtpTransport::relay(host).map_err(err)?.port(account.smtp_port).credentials(credentials).build(),
+        Security::StartTls => SmtpTransport::starttls_relay(host).map_err(err)?.port(account.smtp_port).credentials(credentials).build(),
+        Security::None => SmtpTransport::builder_dangerous(host).port(account.smtp_port).build(),
+    };
+    mailer.send(&message).map_err(|e| format!("No se pudo enviar: {e}"))?;
+    Ok(message.formatted())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_decode_from_modified_utf7() {
+        assert_eq!(decode_mutf7("INBOX"), "INBOX");
+        assert_eq!(decode_mutf7("Facturaci&APM-n"), "Facturación");
+        assert_eq!(decode_mutf7("Compras &- Ventas"), "Compras & Ventas");
+    }
+
+    #[test]
+    fn special_folders_are_recognised_by_attribute_or_name() {
+        assert_eq!(folder_kind("INBOX", "INBOX", &[]), FolderKind::Inbox);
+        assert_eq!(folder_kind("X", "X", &["custom(\"\\\\sent\")".into()]), FolderKind::Sent);
+        assert_eq!(folder_kind("INBOX.Papelera", "INBOX.Papelera", &[]), FolderKind::Trash);
+        assert_eq!(folder_kind("Clientes", "Clientes", &[]), FolderKind::Other);
+    }
+
+    #[test]
+    fn headers_decode_encoded_words_and_addresses() {
+        let raw = b"From: =?UTF-8?Q?Luc=C3=ADa_Gallego?= <lucia@example.com>\r\nTo: a@example.com, B <b@example.com>\r\nSubject: =?UTF-8?B?UHJvcHVlc3RhIGRlIGZpYnJhIMOzcHRpY2E=?=\r\nDate: Mon, 23 Nov 2026 10:42:00 +0100\r\n\r\n";
+        let h = parse_header(raw);
+        assert_eq!(h.from_name, "Lucía Gallego");
+        assert_eq!(h.from_addr, "lucia@example.com");
+        assert_eq!(h.to, "a@example.com, b@example.com");
+        assert_eq!(h.subject, "Propuesta de fibra óptica");
+        assert!(h.timestamp > 0);
+    }
+
+    #[test]
+    fn a_sent_message_reads_back_with_its_text_and_attachment() {
+        let account = Account { name: "Oficina".into(), email: "oficina@example.com".into(), ..Account::default() };
+        let out = Outgoing { to: "cliente@example.com; otro@example.com".into(), subject: "Presupuesto".into(), body: "Hola,\nadjunto el presupuesto.".into(), attachments: vec![("presupuesto.txt".into(), b"123 EUR".to_vec())], ..Outgoing::default() };
+        let bytes = build_message(&account, &out).expect("message builds").formatted();
+        let body = parse_body(&bytes).expect("message parses");
+        assert!(body.text.contains("adjunto el presupuesto"));
+        assert_eq!(body.to, "cliente@example.com, otro@example.com");
+        assert_eq!(body.attachments.len(), 1);
+        assert_eq!(body.attachments[0].name, "presupuesto.txt");
+        assert_eq!(body.attachments[0].data, b"123 EUR");
+    }
+
+    #[test]
+    fn a_message_without_recipient_or_with_a_bad_address_is_refused() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        assert!(build_message(&account, &Outgoing::default()).is_err());
+        assert!(build_message(&account, &Outgoing { to: "no-es-correo".into(), ..Outgoing::default() }).is_err());
+    }
+
+    #[test]
+    fn an_html_only_message_is_shown_as_text() {
+        let raw = b"From: a@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Hola <b>mundo</b></p></body></html>\r\n";
+        let body = parse_body(raw).expect("parses");
+        assert!(body.text.contains("Hola"));
+        assert!(!body.text.contains("<p>"));
+    }
+}

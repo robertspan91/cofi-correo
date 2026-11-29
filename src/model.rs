@@ -1,0 +1,189 @@
+//! Tipos compartidos entre la interfaz y el hilo de correo, y la configuración guardada en disco.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const APP_NAME: &str = "COFI Correo";
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Security {
+    /// TLS desde el primer byte (IMAP 993, SMTP 465).
+    #[default]
+    Tls,
+    /// Conexión en claro que pasa a TLS (IMAP 143, SMTP 587).
+    StartTls,
+    /// Sin cifrar. Solo para servidores de prueba en la propia máquina.
+    None,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Account {
+    pub name: String,
+    pub email: String,
+    pub user: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_security: Security,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: Security,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            email: String::new(),
+            user: String::new(),
+            imap_host: String::new(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+        }
+    }
+}
+
+impl Account {
+    pub fn is_complete(&self) -> bool {
+        !self.email.trim().is_empty() && !self.user.trim().is_empty() && !self.imap_host.trim().is_empty() && !self.smtp_host.trim().is_empty()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Lang {
+    #[default]
+    Es,
+    En,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Config {
+    pub account: Option<Account>,
+    #[serde(default)]
+    pub lang: Lang,
+}
+
+fn config_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join(APP_NAME).join("config.json"))
+}
+
+impl Config {
+    pub fn load() -> Self {
+        config_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Guarda la configuración. La contraseña nunca se escribe aquí.
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path().ok_or("no hay carpeta de configuración")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
+/// La contraseña vive en el Administrador de credenciales de Windows. En otros sistemas solo en memoria.
+pub fn load_password(_email: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        keyring::Entry::new(APP_NAME, _email).ok()?.get_password().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn store_password(_email: &str, _password: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        keyring::Entry::new(APP_NAME, _email).and_then(|e| e.set_password(_password)).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderKind {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Folder {
+    /// Nombre tal como lo da el servidor (UTF-7 modificado); es el que se usa en las órdenes IMAP.
+    pub raw: String,
+    /// Nombre legible.
+    pub display: String,
+    pub kind: FolderKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Header {
+    pub uid: u32,
+    pub from_name: String,
+    pub from_addr: String,
+    pub to: String,
+    pub subject: String,
+    pub timestamp: i64,
+    pub seen: bool,
+    pub flagged: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Attachment {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Body {
+    pub uid: u32,
+    pub text: String,
+    pub to: String,
+    pub cc: String,
+    pub reply_to: String,
+    pub message_id: String,
+    pub references: String,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Outgoing {
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: String,
+    pub references: String,
+    pub attachments: Vec<(String, Vec<u8>)>,
+}
+
+pub enum Cmd {
+    Connect(Account, String),
+    OpenFolder(String),
+    FetchBody(String, u32),
+    SetSeen(String, u32, bool),
+    Delete(String, u32),
+    Send(Box<Outgoing>),
+}
+
+pub enum Event {
+    Connecting,
+    Connected(Vec<Folder>),
+    Messages(String, Vec<Header>),
+    Body(Box<Body>),
+    Deleted(u32),
+    Sent,
+    Error(String),
+}

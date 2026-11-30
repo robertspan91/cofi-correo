@@ -99,6 +99,7 @@ fn english(es: &'static str) -> &'static str {
         "Responder" => "Reply",
         "Responder\na todos" => "Reply\nall",
         "Reenviar" => "Forward",
+        "Responder a todos" => "Reply all",
         "Eliminar" => "Delete",
         "Marcar\nno leído" => "Mark\nunread",
         "Enviar y\nrecibir" => "Send and\nreceive",
@@ -214,6 +215,8 @@ struct OpenMail {
     body: Option<Body>,
     /// El título de su ventana: el asunto más una marca invisible que lo hace único, para dar con ella.
     title: String,
+    /// La cuenta a la que pertenece.
+    account: usize,
     /// Su visor de HTML.
     #[cfg(windows)]
     web: Option<webpane::WebPane>,
@@ -550,6 +553,8 @@ impl App {
     fn mail_windows(&mut self, ctx: &egui::Context) {
         let mut windows = std::mem::take(&mut self.windows);
         let mut print: Option<usize> = None;
+        // 0 responder, 1 responder a todos, 2 reenviar, 3 eliminar.
+        let mut wanted: Option<(usize, u8)> = None;
         let mut keep = vec![true; windows.len()];
         let remote = !self.cfg.block_remote;
         for (index, mail) in windows.iter_mut().enumerate() {
@@ -573,10 +578,18 @@ impl App {
                         ui.label(RichText::new(self.t("Cargando…")).color(MUTED));
                         return;
                     };
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button(format!("📄 {}", self.t("Imprimir"))).clicked() {
+                        for (code, icon, label) in [(0u8, "↩", "Responder"), (1, "↩", "Responder a todos"), (2, "➡", "Reenviar"), (3, "🗑", "Eliminar")] {
+                            if ui.button(format!("{icon} {}", self.t(label))).clicked() {
+                                wanted = Some((index, code));
+                            }
+                        }
+                        if ui.button(format!("📄 {}", self.t("Imprimir"))).clicked() {
                             print = Some(index);
                         }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         for a in body.attachments.iter().filter(|a| a.cid.is_none()) {
                             ui.label(RichText::new(format!("📎 {} ({})", a.name, human_size(a.data.len()))).size(12.0).color(MUTED));
                         }
@@ -600,6 +613,23 @@ impl App {
         if let Some(mail) = print.and_then(|i| windows.get(i)) {
             if let Some(body) = &mail.body {
                 self.print_message(&mail.header, body);
+            }
+        }
+        if let Some((index, code)) = wanted {
+            if let Some((account, h, Some(b))) = windows.get(index).map(|m| (m.account, m.header.clone(), m.body.clone())) {
+                match code {
+                    0 => self.reply_to(account, &h, &b, false),
+                    1 => self.reply_to(account, &h, &b, true),
+                    2 => self.forward(account, &h, &b),
+                    _ => {
+                        if self.demo {
+                            self.messages.retain(|m| m.uid != h.uid || m.folder != h.folder);
+                        } else {
+                            self.send(account, Cmd::Delete(h.folder.clone(), h.uid));
+                        }
+                        keep[index] = false;
+                    }
+                }
             }
         }
         let mut keep = keep.into_iter();
@@ -893,6 +923,28 @@ impl App {
         format!("\n\n{when}, {} {}:\n{quoted}", header.from_name, self.t("escribió"))
     }
 
+    /// Abre la redacción con la respuesta a ese mensaje.
+    fn reply_to(&mut self, from: usize, h: &Header, b: &Body, all: bool) {
+        let own = self.boxes.get(from).map(|b| b.account.email.to_lowercase()).unwrap_or_default();
+        let to = if b.reply_to.is_empty() { h.from_addr.clone() } else { b.reply_to.clone() };
+        let cc = if all {
+            let others: Vec<&str> = b.to.split(", ").chain(b.cc.split(", ")).filter(|a| !a.is_empty() && a.to_lowercase() != own && !to.contains(*a)).collect();
+            others.join(", ")
+        } else {
+            String::new()
+        };
+        let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
+        let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(h, b).trim_start().to_string(), quote_html: self.quote_html(h, b), quote_inline: quote_inline(b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+        self.compose = Some(Compose { from, out, ..Compose::default() });
+    }
+
+    /// Abre la redacción con ese mensaje reenviado.
+    fn forward(&mut self, from: usize, h: &Header, b: &Body) {
+        let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
+        let out = Outgoing { subject: format!("Fwd: {}", h.subject), quote: intro.trim_start().to_string(), quote_html: self.quote_html(h, b), quote_inline: quote_inline(b), attachments: b.attachments.iter().filter(|a| b.html.is_none() || a.cid.is_none()).map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
+        self.compose = Some(Compose { from, out, ..Compose::default() });
+    }
+
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Compose => {
@@ -903,24 +955,12 @@ impl App {
             Action::Reply { all } => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-                let own = self.boxes.get(from).map(|b| b.account.email.to_lowercase()).unwrap_or_default();
-                let to = if b.reply_to.is_empty() { h.from_addr.clone() } else { b.reply_to.clone() };
-                let cc = if all {
-                    let others: Vec<&str> = b.to.split(", ").chain(b.cc.split(", ")).filter(|a| !a.is_empty() && a.to_lowercase() != own && !to.contains(*a)).collect();
-                    others.join(", ")
-                } else {
-                    String::new()
-                };
-                let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(&h, &b).trim_start().to_string(), quote_html: self.quote_html(&h, &b), quote_inline: quote_inline(&b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
-                self.compose = Some(Compose { from, out, ..Compose::default() });
+                self.reply_to(from, &h, &b, all);
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
-                let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
-                let out = Outgoing { subject: format!("Fwd: {}", h.subject), quote: intro.trim_start().to_string(), quote_html: self.quote_html(&h, &b), quote_inline: quote_inline(&b), attachments: b.attachments.iter().filter(|a| b.html.is_none() || a.cid.is_none()).map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-                self.compose = Some(Compose { from, out, ..Compose::default() });
+                self.forward(from, &h, &b);
             }
             Action::Delete if self.marked.len() > 1 || (self.selected.is_none() && !self.marked.is_empty()) => {
                 for (folder, uid) in self.marked.clone() {
@@ -1061,6 +1101,7 @@ impl App {
                 let mark: String = (0..16).map(|bit| if self.next_window >> bit & 1 == 1 { '\u{200C}' } else { '\u{200B}' }).collect();
                 let subject = if header.subject.is_empty() { self.t("(sin asunto)").to_string() } else { header.subject.clone() };
                 self.windows.push(OpenMail {
+                    account: self.current.as_ref().map(|(a, _)| *a).unwrap_or(0),
                     id: self.next_window,
                     title: format!("{subject}{mark}"),
                     header,

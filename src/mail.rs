@@ -434,7 +434,8 @@ pub fn draft_text(account: &Account, out: &Outgoing) -> Vec<u8> {
     }
     text.push_str(&format!("Subject: {}\r\nDate: {}\r\n", word(out.subject.trim()), chrono::Local::now().to_rfc2822()));
     text.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
-    text.push_str(&out.body.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let body = if out.quote.trim().is_empty() { out.body.clone() } else { format!("{}\n\n{}", out.body.trim_end(), out.quote.trim()) };
+    text.push_str(&body.replace("\r\n", "\n").replace('\n', "\r\n"));
     text.into_bytes()
 }
 
@@ -638,15 +639,67 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
         let refs = if out.references.is_empty() { out.in_reply_to.clone() } else { format!("{} {}", out.references, out.in_reply_to) };
         builder = builder.references(refs);
     }
-    if out.attachments.is_empty() {
-        return builder.header(ContentType::TEXT_PLAIN).body(out.body.clone()).map_err(err);
-    }
-    let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(out.body.clone()));
+    let plain = plain_text(out);
     let octet = ContentType::parse("application/octet-stream").map_err(err)?;
-    for (name, data) in &out.attachments {
-        parts = parts.singlepart(Part::new(name.clone()).body(data.clone(), octet.clone()));
+    let Some(signature) = &out.signature else {
+        // Sin firma: solo texto.
+        if out.attachments.is_empty() {
+            return builder.header(ContentType::TEXT_PLAIN).body(plain).map_err(err);
+        }
+        let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(plain));
+        for (name, data) in &out.attachments {
+            parts = parts.singlepart(Part::new(name.clone()).body(data.clone(), octet.clone()));
+        }
+        return builder.multipart(parts).map_err(err);
+    };
+    // Con firma: texto y HTML como alternativas, las imágenes de la firma incrustadas y, fuera, los adjuntos.
+    let alternative = MultiPart::alternative().singlepart(SinglePart::plain(plain)).singlepart(SinglePart::html(html_text(out, signature)));
+    let mut content = if signature.inline.is_empty() {
+        alternative
+    } else {
+        let mut related = MultiPart::related().multipart(alternative);
+        for image in &signature.inline {
+            related = related.singlepart(Part::new_inline(image.cid.clone()).body(image.data.clone(), ContentType::parse(&image.mime).map_err(err)?));
+        }
+        related
+    };
+    if !out.attachments.is_empty() {
+        content = MultiPart::mixed().multipart(content);
+        for (name, data) in &out.attachments {
+            content = content.singlepart(Part::new(name.clone()).body(data.clone(), octet.clone()));
+        }
     }
-    builder.multipart(parts).map_err(err)
+    builder.multipart(content).map_err(err)
+}
+
+pub fn base64_text(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// El mensaje en texto: lo escrito, la firma y, al final, lo citado.
+pub fn plain_text(out: &Outgoing) -> String {
+    let mut text = out.body.trim_end().to_string();
+    if let Some(signature) = out.signature.as_ref().filter(|s| !s.plain.trim().is_empty()) {
+        text.push_str("\n\n");
+        text.push_str(signature.plain.trim());
+    }
+    if !out.quote.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(out.quote.trim());
+    }
+    text.push('\n');
+    text
+}
+
+/// El mensaje en HTML: lo escrito, la firma y lo citado como cita.
+pub fn html_text(out: &Outgoing, signature: &Signature) -> String {
+    let lines = |text: &str| text.trim_end().lines().map(crate::signature::escape).collect::<Vec<_>>().join("<br>");
+    let mut html = format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#1e262c\">{}</div>{}", lines(&out.body), signature.html);
+    if !out.quote.trim().is_empty() {
+        let quoted: String = out.quote.trim().lines().map(|l| l.strip_prefix("> ").or_else(|| l.strip_prefix('>')).unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        html.push_str(&format!("<blockquote style=\"margin:14px 0 0;padding-left:10px;border-left:2px solid #c5ced3;color:#555;font-family:'Segoe UI',Arial,sans-serif;font-size:13px\">{}</blockquote>", lines(&quoted)));
+    }
+    html
 }
 
 pub fn send_mail(account: &Account, password: &str, out: &Outgoing) -> Result<Vec<u8>, String> {
@@ -689,6 +742,24 @@ mod tests {
         assert!(parse_body(&raw).expect("parses").text.contains("seguimos mañana"));
         // Un borrador sin destinatario también se puede guardar.
         assert!(!draft_text(&account, &Outgoing::default()).is_empty());
+    }
+
+    #[test]
+    fn a_signed_message_goes_out_as_text_and_html_with_the_signature_images_inside() {
+        let account = Account { name: "Carmen Ramos".into(), role: "Administrativa".into(), email: "carmen@example.com".into(), ..Account::default() };
+        let signature = crate::signature::cofi(&account);
+        let out = Outgoing { to: "a@example.com".into(), subject: "Hola".into(), body: "Buenos días,\nle escribo por <la factura>.".into(), quote: "El lunes, X escribió:\n> texto anterior".into(), signature: Some(signature), attachments: vec![("nota.txt".into(), b"n".to_vec())], ..Outgoing::default() };
+        let bytes = build_message(&account, &out).expect("builds").formatted();
+        let body = parse_body(&bytes).expect("parses");
+        // La parte de texto: lo escrito, luego la firma y al final lo citado.
+        let (wrote, signed, quoted) = (body.text.find("le escribo").expect("body"), body.text.find("Carmen Ramos").expect("signature"), body.text.find("texto anterior").expect("quote"));
+        assert!(wrote < signed && signed < quoted);
+        let html = body.html.expect("has an html part");
+        assert!(html.contains("&lt;la factura&gt;"), "what the user typed is escaped");
+        assert!(html.contains("cid:cofi-logo") && html.contains("<blockquote"));
+        let cids: Vec<&str> = body.attachments.iter().filter_map(|a| a.cid.as_deref()).collect();
+        assert!(cids.contains(&"cofi-logo") && cids.contains(&"cofi-qr"), "{cids:?}");
+        assert!(body.attachments.iter().any(|a| a.name == "nota.txt" && a.cid.is_none()));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 mod mail;
 mod model;
+mod signature;
 #[cfg(windows)]
 mod webpane;
 
@@ -37,6 +38,15 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Cargo" => "Job title",
+        "Firma de COFI" => "COFI signature",
+        "Texto" => "Text",
+        "Sin firma" => "No signature",
+        "Incluir la firma" => "Include the signature",
+        "Texto citado" => "Quoted text",
+        "Imágenes" => "Images",
+        "Cargar las imágenes remotas" => "Load remote images",
+        "La firma lleva el nombre, el cargo y el correo de esta cuenta." => "The signature carries this account's name, job title and address.",
         "Ver con formato" => "Show formatted",
         "Ver como texto" => "Show as text",
         "Mostrar imágenes remotas" => "Show remote images",
@@ -145,6 +155,10 @@ struct Compose {
     field: u8,
     /// El borrador del servidor del que sale este mensaje; se borra al enviarlo.
     draft: Option<(String, u32)>,
+    /// El usuario quitó la firma de este mensaje.
+    no_signature: bool,
+    /// La cuenta para la que se preparó la firma puesta; al cambiar de cuenta se rehace.
+    signed_for: Option<usize>,
 }
 
 /// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
@@ -272,6 +286,15 @@ impl App {
             style.spacing.item_spacing = vec2(8.0, 6.0);
             style.spacing.button_padding = vec2(10.0, 5.0);
         });
+        // Símbolos que la fuente incluida no trae (relojes, flechas…): los de Windows, si están.
+        if let Ok(symbols) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("symbols".to_owned(), egui::FontData::from_owned(symbols).into());
+            for family in fonts.families.values_mut() {
+                family.push("symbols".to_owned());
+            }
+            ctx.set_fonts(fonts);
+        }
         let logo = image::load_from_memory(include_bytes!("../assets/logo-blanco.png")).ok().map(|img| {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -302,7 +325,7 @@ impl App {
             web: None,
             web_failed: false,
             web_rect: None,
-            show_remote: false,
+            show_remote: true,
             text_mode: false,
             last_check: 0.0,
             notice: None,
@@ -354,12 +377,15 @@ impl App {
         }
     }
 
-    fn signature(&self, account: usize) -> String {
-        let signature = self.boxes.get(account).map(|b| b.account.signature.trim()).unwrap_or("");
-        if signature.is_empty() {
-            String::new()
-        } else {
-            format!("\n\n-- \n{signature}")
+    /// La firma que le toca a un mensaje enviado desde esa cuenta.
+    fn signature(&self, account: usize) -> Option<Signature> {
+        let account = &self.boxes.get(account)?.account;
+        let text = account.signature.trim();
+        match account.signature_kind() {
+            SignatureKind::Cofi => Some(signature::cofi(account)),
+            SignatureKind::Text if !text.is_empty() => Some(Signature { html: format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:13px;color:#444;margin-top:14px\">{}</div>", text.lines().map(signature::escape).collect::<Vec<_>>().join("<br>")), plain: format!("-- \n{text}"), inline: Vec::new() }),
+            SignatureKind::Html if !text.is_empty() => Some(Signature { html: format!("<div style=\"margin-top:14px\">{text}</div>"), plain: mail::clean_text(&html2text::from_read(text.as_bytes(), 100)), inline: Vec::new() }),
+            _ => None,
         }
     }
 
@@ -596,8 +622,7 @@ impl App {
             Action::Compose => {
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
                 self.notice = None;
-                let out = Outgoing { body: self.signature(from), ..Outgoing::default() };
-                self.compose = Some(Compose { from, out, ..Compose::default() });
+                self.compose = Some(Compose { from, ..Compose::default() });
             }
             Action::Reply { all } => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
@@ -611,15 +636,15 @@ impl App {
                     String::new()
                 };
                 let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, body: format!("{}{}", self.signature(from), self.quote(&h, &b)), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
-                self.compose = Some(Compose { from, out, sending: false, field: 0, draft: None });
+                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(&h, &b).trim_start().to_string(), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+                self.compose = Some(Compose { from, out, ..Compose::default() });
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
-                let out = Outgoing { subject: format!("Fwd: {}", h.subject), body: intro, attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
+                let out = Outgoing { subject: format!("Fwd: {}", h.subject), quote: intro.trim_start().to_string(), attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-                self.compose = Some(Compose { from, out, sending: false, field: 0, draft: None });
+                self.compose = Some(Compose { from, out, ..Compose::default() });
             }
             Action::Delete if self.marked.len() > 1 || (self.selected.is_none() && !self.marked.is_empty()) => {
                 for (folder, uid) in self.marked.clone() {
@@ -797,7 +822,7 @@ impl App {
                 self.selected = Some(uid);
                 self.selected_folder = folder.clone();
                 self.marked = vec![(folder.clone(), uid)];
-                self.show_remote = false;
+                self.show_remote = !self.cfg.block_remote;
                 self.anchor = Some((folder.clone(), uid));
                 self.body = None;
                 self.images_ready = false;
@@ -920,6 +945,17 @@ impl App {
                         });
                     }
                     Tab::View => {
+                        self.group(ui, "Imágenes", 210.0, |app, ui| {
+                            let mut load = !app.cfg.block_remote;
+                            let label = app.t("Cargar las imágenes remotas");
+                            if ui.checkbox(&mut load, label).changed() {
+                                app.cfg.block_remote = !load;
+                                app.show_remote = load;
+                                if !app.demo {
+                                    let _ = app.cfg.save();
+                                }
+                            }
+                        });
                         self.group(ui, "Idioma", 110.0, |app, ui| {
                             let before = app.cfg.lang;
                             ui.vertical(|ui| {
@@ -1389,6 +1425,14 @@ impl App {
 
     fn compose_window(&mut self, ctx: &egui::Context) {
         let Some(mut compose) = self.compose.take() else { return };
+        // La firma sigue a la cuenta elegida en «Desde»; quitada por el usuario, no se vuelve a poner.
+        if compose.no_signature {
+            compose.out.signature = None;
+            compose.signed_for = None;
+        } else if compose.signed_for != Some(compose.from) {
+            compose.out.signature = self.signature(compose.from);
+            compose.signed_for = Some(compose.from);
+        }
         let mut open = true;
         let mut send = false;
         let mut save_draft = false;
@@ -1458,8 +1502,17 @@ impl App {
                 if ui.button(format!("📄 {}", self.t("Imprimir"))).on_hover_text(self.t("Se abre en el navegador; imprime desde allí con Ctrl+P.")).clicked() {
                     let from = self.boxes.get(compose.from).map(|b| b.account.email.clone()).unwrap_or_default();
                     let meta = [(self.t("De"), from), (self.t("Para"), compose.out.to.clone()), (self.t("CC"), compose.out.cc.clone())];
-                    let (subject, text) = (compose.out.subject.clone(), compose.out.body.clone());
-                    self.open_page(&subject, &meta, None, &text);
+                    let subject = compose.out.subject.clone();
+                    let text = mail::plain_text(&compose.out);
+                    // Con firma se ve como saldrá; sus imágenes van incrustadas en la página.
+                    let html = compose.out.signature.as_ref().map(|signature| {
+                        let mut html = mail::html_text(&compose.out, signature);
+                        for image in &signature.inline {
+                            html = html.replace(&format!("cid:{}", image.cid), &format!("data:{};base64,{}", image.mime, mail::base64_text(&image.data)));
+                        }
+                        html
+                    });
+                    self.open_page(&subject, &meta, html.as_deref(), &text);
                 }
                 if ui.button(self.t("Adjuntar…")).on_hover_text(self.t("Puedes arrastrar archivos a esta ventana para adjuntarlos.")).clicked() {
                     if let Some(paths) = rfd::FileDialog::new().pick_files() {
@@ -1481,9 +1534,17 @@ impl App {
                     compose.out.attachments.remove(i);
                 }
             });
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut compose.out.body).desired_width(f32::INFINITY).desired_rows(16));
+            egui::ScrollArea::vertical().id_salt("compose-body").max_height(300.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut compose.out.body).desired_width(f32::INFINITY).desired_rows(if compose.out.quote.is_empty() { 15 } else { 9 }));
             });
+            // Lo citado va aparte: al enviar queda debajo de la firma.
+            if !compose.out.quote.is_empty() {
+                egui::CollapsingHeader::new(self.t("Texto citado")).id_salt("compose-quote").show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("compose-quote-scroll").max_height(140.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut compose.out.quote).desired_width(f32::INFINITY).desired_rows(5));
+                    });
+                });
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let label = if compose.sending { self.t("Enviando…") } else { self.t("Enviar") };
@@ -1496,6 +1557,11 @@ impl App {
                 }
                 let receipt = self.t("Pedir confirmación de lectura");
                 ui.checkbox(&mut compose.out.receipt, receipt);
+                let mut signed = !compose.no_signature;
+                let label = self.t("Incluir la firma");
+                if ui.checkbox(&mut signed, label).changed() {
+                    compose.no_signature = !signed;
+                }
             });
         });
         if save_draft {
@@ -1572,8 +1638,30 @@ impl App {
                 ui.label(self.t("Grupo"));
                 ui.add(egui::TextEdit::singleline(&mut account.group).desired_width(300.0).hint_text("CO-FI"));
                 ui.end_row();
+                ui.label(self.t("Cargo"));
+                ui.add(egui::TextEdit::singleline(&mut account.role).desired_width(300.0).hint_text("Administrativa"));
+                ui.end_row();
                 ui.label(self.t("Firma"));
-                ui.add(egui::TextEdit::multiline(&mut account.signature).desired_width(300.0).desired_rows(3));
+                let mut kind = account.signature_kind();
+                let names = [(SignatureKind::Cofi, self.t("Firma de COFI")), (SignatureKind::Text, self.t("Texto")), (SignatureKind::Html, "HTML"), (SignatureKind::None, self.t("Sin firma"))];
+                let chosen = names.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).unwrap_or("");
+                egui::ComboBox::from_id_salt("signature-kind").selected_text(chosen).show_ui(ui, |ui| {
+                    for (value, name) in names {
+                        ui.selectable_value(&mut kind, value, name);
+                    }
+                });
+                account.signature_kind = Some(kind);
+                ui.end_row();
+                ui.label("");
+                match kind {
+                    SignatureKind::Cofi => {
+                        ui.label(RichText::new(self.t("La firma lleva el nombre, el cargo y el correo de esta cuenta.")).size(12.0).color(MUTED));
+                    }
+                    SignatureKind::Text | SignatureKind::Html => {
+                        ui.add(egui::TextEdit::multiline(&mut account.signature).desired_width(300.0).desired_rows(4).code_editor());
+                    }
+                    SignatureKind::None => {}
+                }
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -1886,6 +1974,20 @@ fn main() -> eframe::Result {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
+        }
+        return Ok(());
+    }
+    // `--firma NOMBRE CARGO CORREO SALIDA.html`: escribe la firma de COFI de esa persona como página suelta.
+    if let Some(i) = args.iter().position(|a| a == "--firma") {
+        let [name, role, email, output, ..] = &args[i + 1..] else { std::process::exit(2) };
+        let signature = signature::cofi(&Account { name: name.clone(), role: role.clone(), email: email.clone(), ..Account::default() });
+        let mut html = signature.html;
+        for image in &signature.inline {
+            html = html.replace(&format!("cid:{}", image.cid), &format!("data:{};base64,{}", image.mime, mail::base64_text(&image.data)));
+        }
+        if let Err(e) = std::fs::write(output, format!("<!doctype html><meta charset=\"utf-8\"><body style=\"margin:16px\">{html}</body>")) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
         }
         return Ok(());
     }

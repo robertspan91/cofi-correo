@@ -30,9 +30,41 @@ pub struct Account {
     /// Grupo bajo el que aparece la cuenta en el panel (por ejemplo, la empresa). Vacío: suelta.
     #[serde(default)]
     pub group: String,
-    /// Firma que se añade a los mensajes nuevos de esta cuenta.
+    /// La firma propia (texto o HTML, según `signature_kind`).
     #[serde(default)]
     pub signature: String,
+    /// El cargo de la persona, para la firma de COFI.
+    #[serde(default)]
+    pub role: String,
+    /// Qué firma se usa. Sin elegir: la de COFI, salvo que ya hubiera una firma de texto escrita.
+    #[serde(default)]
+    pub signature_kind: Option<SignatureKind>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SignatureKind {
+    /// La firma corporativa, generada con el nombre, el cargo y el correo de la cuenta.
+    Cofi,
+    Text,
+    Html,
+    None,
+}
+
+/// Una imagen incrustada en el HTML de un mensaje (`cid:`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inline {
+    pub cid: String,
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// La firma de un mensaje: en HTML, en texto y con sus imágenes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Signature {
+    pub html: String,
+    pub plain: String,
+    pub inline: Vec<Inline>,
 }
 
 impl Default for Account {
@@ -49,11 +81,17 @@ impl Default for Account {
             smtp_security: Security::Tls,
             group: String::new(),
             signature: String::new(),
+            role: String::new(),
+            signature_kind: None,
         }
     }
 }
 
 impl Account {
+    pub fn signature_kind(&self) -> SignatureKind {
+        self.signature_kind.unwrap_or(if self.signature.trim().is_empty() { SignatureKind::Cofi } else { SignatureKind::Text })
+    }
+
     pub fn is_complete(&self) -> bool {
         !self.email.trim().is_empty() && !self.user.trim().is_empty() && !self.imap_host.trim().is_empty() && !self.smtp_host.trim().is_empty()
     }
@@ -75,6 +113,9 @@ pub struct Config {
     account: Option<Account>,
     #[serde(default)]
     pub lang: Lang,
+    /// No cargar las imágenes remotas de los mensajes hasta que se pidan.
+    #[serde(default)]
+    pub block_remote: bool,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -214,6 +255,10 @@ pub struct Outgoing {
     pub bcc: String,
     /// Pide al destinatario una confirmación de lectura.
     pub receipt: bool,
+    /// El texto citado (respuesta o reenvío); va después de la firma.
+    pub quote: String,
+    /// La firma; con ella el mensaje sale también en HTML.
+    pub signature: Option<Signature>,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,

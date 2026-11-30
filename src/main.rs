@@ -212,6 +212,48 @@ struct OpenMail {
     id: u64,
     header: Header,
     body: Option<Body>,
+    /// El título de su ventana: el asunto más una marca invisible que lo hace único, para dar con ella.
+    title: String,
+    /// Su visor de HTML.
+    #[cfg(windows)]
+    web: Option<webpane::WebPane>,
+    web_failed: bool,
+}
+
+impl OpenMail {
+    /// Coloca el visor de HTML de esta ventana en `rect`, creándolo cuando la ventana ya existe.
+    #[cfg(windows)]
+    fn show_html(&mut self, ctx: &egui::Context, rect: egui::Rect, remote: bool) {
+        let Some(body) = &self.body else { return };
+        if self.web.is_none() {
+            match webpane::WebPane::for_window_titled(&self.title) {
+                // La ventana se crea al terminar el primer fotograma; se vuelve a intentar en el siguiente.
+                None => {
+                    ctx.request_repaint();
+                    return;
+                }
+                Some(Ok(web)) => self.web = Some(web),
+                Some(Err(_)) => {
+                    self.web_failed = true;
+                    return;
+                }
+            }
+        }
+        let scale = ctx.pixels_per_point();
+        let key = (self.header.folder.clone(), self.header.uid, remote);
+        let px = [rect.min.x * scale, rect.min.y * scale, rect.width() * scale, rect.height() * scale];
+        if let Some(web) = &mut self.web {
+            if web.show(px, &key, || mail::html_view(body, remote).unwrap_or_default()).is_err() {
+                self.web_failed = true;
+                web.hide();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn show_html(&mut self, _ctx: &egui::Context, _rect: egui::Rect, _remote: bool) {
+        let _ = &self.title;
+    }
 }
 
 enum UpdateMsg {
@@ -504,18 +546,20 @@ impl App {
         }
     }
 
-    /// Las ventanas de los mensajes abiertos aparte: asunto, remitente y texto, con su botón de imprimir.
+    /// Las ventanas de los mensajes abiertos aparte: cabecera y, debajo, el mensaje con su formato.
     fn mail_windows(&mut self, ctx: &egui::Context) {
         let mut windows = std::mem::take(&mut self.windows);
         let mut print: Option<usize> = None;
         let mut keep = vec![true; windows.len()];
-        for (index, mail) in windows.iter().enumerate() {
+        let remote = !self.cfg.block_remote;
+        for (index, mail) in windows.iter_mut().enumerate() {
             let subject = if mail.header.subject.is_empty() { self.t("(sin asunto)").to_string() } else { mail.header.subject.clone() };
-            let viewport = egui::ViewportBuilder::default().with_title(subject.clone()).with_inner_size([820.0, 640.0]).with_min_inner_size([420.0, 300.0]);
+            let viewport = egui::ViewportBuilder::default().with_title(mail.title.clone()).with_inner_size([860.0, 680.0]).with_min_inner_size([420.0, 300.0]);
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("correo", mail.id)), viewport, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     keep[index] = false;
                 }
+                let mut html_rect = None;
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(22, 16))).show(ctx, |ui| {
                     ui.label(RichText::new(&subject).size(19.0).strong().color(NAVY));
                     ui.horizontal(|ui| {
@@ -530,7 +574,7 @@ impl App {
                         return;
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button(format!("📄 {}", self.t("Imprimir"))).on_hover_text(self.t("Ver en el navegador")).clicked() {
+                        if ui.small_button(format!("📄 {}", self.t("Imprimir"))).clicked() {
                             print = Some(index);
                         }
                         for a in body.attachments.iter().filter(|a| a.cid.is_none()) {
@@ -538,10 +582,19 @@ impl App {
                         }
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
-                    });
+                    if body.html.is_some() && cfg!(windows) && !mail.web_failed {
+                        // Con formato: el visor ocupa el resto de la ventana.
+                        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                        html_rect = Some(rect);
+                    } else {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
+                        });
+                    }
                 });
+                if let Some(rect) = html_rect {
+                    mail.show_html(ctx, rect, remote);
+                }
             });
         }
         if let Some(mail) = print.and_then(|i| windows.get(i)) {
@@ -1004,7 +1057,18 @@ impl App {
                 let loaded = self.body.clone().filter(|_| self.selected == Some(uid) && self.selected_folder == folder);
                 let fetch = loaded.is_none() && !self.demo;
                 self.next_window += 1;
-                self.windows.push(OpenMail { id: self.next_window, header, body: loaded });
+                // La marca: el número de la ventana en binario, escrito con dos caracteres de ancho cero.
+                let mark: String = (0..16).map(|bit| if self.next_window >> bit & 1 == 1 { '\u{200C}' } else { '\u{200B}' }).collect();
+                let subject = if header.subject.is_empty() { self.t("(sin asunto)").to_string() } else { header.subject.clone() };
+                self.windows.push(OpenMail {
+                    id: self.next_window,
+                    title: format!("{subject}{mark}"),
+                    header,
+                    body: loaded,
+                    #[cfg(windows)]
+                    web: None,
+                    web_failed: false,
+                });
                 if let (true, Some(account)) = (fetch, self.current.as_ref().map(|(a, _)| *a)) {
                     self.send(account, Cmd::FetchBody(folder, uid));
                 }

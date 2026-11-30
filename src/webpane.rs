@@ -25,7 +25,33 @@ fn external(url: &str) {
     }
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+}
+
+/// Una ventana de Windows por su identificador, para colgarle un visor.
+struct Hwnd(std::num::NonZeroIsize);
+
+impl HasWindowHandle for Hwnd {
+    fn window_handle(&self) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError> {
+        let raw = wry::raw_window_handle::RawWindowHandle::Win32(wry::raw_window_handle::Win32WindowHandle::new(self.0));
+        // SAFETY: el identificador es el de una ventana de este proceso, recién encontrada por su título, y el
+        // visor que se cuelga de ella se destruye al cerrar esa ventana.
+        Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(raw) })
+    }
+}
+
 impl WebPane {
+    /// El visor para la ventana que tiene exactamente ese título. `None` si la ventana aún no existe.
+    pub fn for_window_titled(title: &str) -> Option<Result<Self, String>> {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` es una cadena UTF-16 terminada en cero que vive durante la llamada; la clase nula
+        // significa «cualquier clase».
+        let found = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        Some(Self::new(&Hwnd(std::num::NonZeroIsize::new(found)?)))
+    }
+
     pub fn new<W: HasWindowHandle>(window: &W) -> Result<Self, String> {
         let view = wry::WebViewBuilder::new()
             .with_javascript_disabled()

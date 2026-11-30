@@ -1,6 +1,6 @@
 [package]
 name = "cofi-correo"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2021"
 description = "COFI Correo: cliente de correo IMAP/SMTP de la suite ofimática de COFI"
 license = "MIT OR Apache-2.0"

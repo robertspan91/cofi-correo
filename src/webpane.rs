@@ -5,6 +5,7 @@
 
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
+use wry::WebViewBuilderExtWindows;
 
 /// Carpeta, uid y si se muestran las imágenes remotas: lo que identifica lo que hay cargado.
 pub type Key = (String, u32, bool);
@@ -57,6 +58,9 @@ impl WebPane {
             .with_javascript_disabled()
             .with_visible(false)
             .with_devtools(false)
+            // Siempre sobre blanco, aunque Windows esté en modo oscuro.
+            .with_background_color((255, 255, 255, 255))
+            .with_theme(wry::Theme::Light)
             .with_navigation_handler(|url| {
                 // Solo carga el propio mensaje; cualquier otro destino va al navegador del usuario.
                 if url.starts_with("about:") || url.starts_with("data:text/html") || url.contains(PAGE_FILE) {

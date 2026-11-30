@@ -662,7 +662,7 @@ pub fn html_view(body: &Body, remote_images: bool) -> Option<String> {
     }
     let images = if remote_images { "img-src data: https: http:" } else { "img-src data:" };
     Some(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; {images}\"><base target=\"_blank\"><style>body{{font-family:'Segoe UI',sans-serif;font-size:14px;margin:12px;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}</style></head><body>{html}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; {images}\"><meta name=\"color-scheme\" content=\"only light\"><base target=\"_blank\"><style>html{{color-scheme:only light;background:#fff;color:#000}}body{{font-family:'Segoe UI',sans-serif;font-size:14px;margin:12px;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}</style></head><body>{html}</body></html>"
     ))
 }
 

@@ -189,6 +189,8 @@ pub struct Header {
 pub struct Attachment {
     pub name: String,
     pub data: Vec<u8>,
+    /// Su Content-ID, si el HTML del mensaje la usa como imagen incrustada (`cid:`).
+    pub cid: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

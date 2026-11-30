@@ -536,9 +536,12 @@ fn collect_parts(part: &mailparse::ParsedMail, plain: &mut Option<String>, html:
         for sub in &part.subparts {
             collect_parts(sub, plain, html, attachments);
         }
-    } else if is_attachment || (filename.is_some() && !mime.starts_with("text/")) {
+    } else if is_attachment || mime.starts_with("image/") || (filename.is_some() && !mime.starts_with("text/")) {
         if let Ok(data) = part.get_body_raw() {
-            attachments.push(Attachment { name: filename.unwrap_or_else(|| "adjunto".into()), data });
+            let cid = part.headers.get_first_value("Content-ID").map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_string()).filter(|c| !c.is_empty());
+            // Una imagen incrustada sin nombre toma uno de su tipo, para poder mostrarla y guardarla.
+            let name = filename.unwrap_or_else(|| if mime.starts_with("image/") { format!("imagen.{}", mime.trim_start_matches("image/").replace("jpeg", "jpg")) } else { "adjunto".into() });
+            attachments.push(Attachment { name, data, cid });
         }
     } else if mime == "text/plain" && plain.is_none() {
         *plain = part.get_body().ok();
@@ -570,6 +573,34 @@ pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
         references: get("References"),
         attachments,
     })
+}
+
+/// La página que muestra el visor: el HTML del mensaje con sus imágenes incrustadas resueltas y una
+/// política que solo deja estilos e imágenes (las remotas, solo si se piden). Sin HTML, no hay página.
+pub fn html_view(body: &Body, remote_images: bool) -> Option<String> {
+    let mut html = body.html.clone()?;
+    for a in &body.attachments {
+        let Some(cid) = &a.cid else { continue };
+        let lower = a.name.to_lowercase();
+        let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else if lower.ends_with(".svg") {
+            // Un SVG puede llevar scripts; no se incrusta.
+            continue;
+        } else {
+            "image/png"
+        };
+        let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&a.data));
+        html = html.replace(&format!("cid:{cid}"), &uri);
+    }
+    let images = if remote_images { "img-src data: https: http:" } else { "img-src data:" };
+    Some(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; {images}\"><base target=\"_blank\"><style>body{{font-family:'Segoe UI',sans-serif;font-size:14px;margin:12px;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}</style></head><body>{html}</body></html>"
+    ))
 }
 
 fn mailboxes(list: &str) -> Result<Vec<lettre::message::Mailbox>, String> {
@@ -729,6 +760,20 @@ mod tests {
         let message = build_message(&account, &out).expect("builds");
         assert!(message.envelope().to().iter().any(|a| a.to_string() == "oculto@example.com"));
         assert!(!String::from_utf8_lossy(&message.formatted()).contains("oculto@example.com"));
+    }
+
+    #[test]
+    fn the_html_view_embeds_inline_images_and_blocks_remote_content_until_asked() {
+        let raw = b"From: a@example.com\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hola <img src=\"cid:logo@x\"> <img src=\"https://example.com/p.gif\"></p>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--b--\r\n";
+        let body = parse_body(raw).expect("parses");
+        assert_eq!(body.attachments.len(), 1, "the inline image without a file name is kept");
+        let page = html_view(&body, false).expect("has html");
+        assert!(page.contains("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!page.contains("cid:logo@x"));
+        assert!(page.contains("img-src data:\""), "remote images are blocked by default");
+        assert!(page.contains("default-src 'none'"));
+        assert!(html_view(&body, true).expect("has html").contains("img-src data: https: http:"));
+        assert!(html_view(&Body::default(), false).is_none(), "a text-only message has no page");
     }
 
     #[test]

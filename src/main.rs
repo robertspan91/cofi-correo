@@ -3,6 +3,8 @@
 
 mod mail;
 mod model;
+#[cfg(windows)]
+mod webpane;
 
 use egui::{vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense};
 use model::*;
@@ -35,6 +37,9 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Ver con formato" => "Show formatted",
+        "Ver como texto" => "Show as text",
+        "Mostrar imágenes remotas" => "Show remote images",
         "Etiqueta" => "Label",
         "Importante" => "Important",
         "Trabajo" => "Work",
@@ -230,6 +235,17 @@ struct App {
     new_folder: Option<String>,
     /// Al llegar el cuerpo del mensaje abierto, pasarlo a la ventana de redactar.
     draft_wanted: bool,
+    /// El visor de HTML (WebView2), creado al abrir el primer mensaje con formato.
+    #[cfg(windows)]
+    web: Option<webpane::WebPane>,
+    /// El visor no se pudo crear: los mensajes se muestran como texto.
+    web_failed: bool,
+    /// Dónde va el visor en este fotograma; `None` si no toca mostrarlo.
+    web_rect: Option<egui::Rect>,
+    /// Mostrar las imágenes remotas del mensaje abierto.
+    show_remote: bool,
+    /// Ver el mensaje como texto aunque traiga formato.
+    text_mode: bool,
     /// Cuándo se preguntó por última vez al servidor si hay correo nuevo (segundos de la interfaz).
     last_check: f64,
     notice: Option<&'static str>,
@@ -282,6 +298,12 @@ impl App {
             only_unread: false,
             new_folder: None,
             draft_wanted: false,
+            #[cfg(windows)]
+            web: None,
+            web_failed: false,
+            web_rect: None,
+            show_remote: false,
+            text_mode: false,
             last_check: 0.0,
             notice: None,
             error: None,
@@ -775,6 +797,7 @@ impl App {
                 self.selected = Some(uid);
                 self.selected_folder = folder.clone();
                 self.marked = vec![(folder.clone(), uid)];
+                self.show_remote = false;
                 self.anchor = Some((folder.clone(), uid));
                 self.body = None;
                 self.images_ready = false;
@@ -1222,6 +1245,25 @@ impl App {
                 });
                 ui.separator();
             }
+            // Con formato: el visor de HTML ocupa el resto del panel. Si no, el texto y las imágenes adjuntas.
+            let can_format = body.html.is_some() && cfg!(windows) && !self.web_failed;
+            let mut toggle_text = false;
+            let mut ask_remote = false;
+            if can_format {
+                ui.horizontal(|ui| {
+                    if ui.small_button(self.t(if self.text_mode { "Ver con formato" } else { "Ver como texto" })).clicked() {
+                        toggle_text = true;
+                    }
+                    let has_remote = body.html.as_deref().is_some_and(|h| h.contains("http://") || h.contains("https://"));
+                    if !self.text_mode && !self.show_remote && has_remote && ui.small_button(self.t("Mostrar imágenes remotas")).clicked() {
+                        ask_remote = true;
+                    }
+                });
+            }
+            if can_format && !self.text_mode {
+                let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                self.web_rect = Some(rect);
+            } else {
             egui::ScrollArea::vertical().id_salt("body").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
                 // Las imágenes adjuntas (y las incrustadas en el mensaje) se muestran debajo del texto.
@@ -1248,6 +1290,13 @@ impl App {
                     ui.image((texture.id(), vec2(width, size.y * width / size.x)));
                 }
             });
+            }
+            if toggle_text {
+                self.text_mode = !self.text_mode;
+            }
+            if ask_remote {
+                self.show_remote = true;
+            }
             if let Some(i) = save {
                 let a = &body.attachments[i];
                 if let Some(path) = rfd::FileDialog::new().set_file_name(&a.name).save_file() {
@@ -1257,6 +1306,46 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Lleva el visor de HTML al sitio que el panel de lectura le reservó, o lo esconde. Es una ventana
+    /// hija que tapa lo que haya debajo, así que se esconde mientras hay un diálogo o un menú abierto.
+    #[cfg(windows)]
+    fn sync_web(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let covered = self.compose.is_some() || self.account_dialog.is_some() || self.new_folder.is_some() || ctx.memory(|m| m.any_popup_open());
+        let (Some(rect), Some(body), false) = (self.web_rect, self.body.as_ref(), covered) else {
+            if let Some(web) = &mut self.web {
+                web.hide();
+            }
+            return;
+        };
+        if self.web.is_none() {
+            match webpane::WebPane::new(frame) {
+                Ok(web) => self.web = Some(web),
+                Err(e) => {
+                    self.web_failed = true;
+                    self.error = Some(format!("No se pudo abrir el visor de HTML ({e}); los mensajes se muestran como texto."));
+                    return;
+                }
+            }
+        }
+        let scale = ctx.pixels_per_point();
+        let remote = self.show_remote;
+        let key = (self.selected_folder.clone(), body.uid, remote);
+        let px = [rect.min.x * scale, rect.min.y * scale, rect.width() * scale, rect.height() * scale];
+        if let Some(web) = &mut self.web {
+            if let Err(e) = web.show(px, &key, || mail::html_view(body, remote).unwrap_or_default()) {
+                self.web_failed = true;
+                web.hide();
+                self.error = Some(format!("El visor de HTML falló ({e}); los mensajes se muestran como texto."));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_web(&mut self, _ctx: &egui::Context, _frame: &eframe::Frame) {
+        // Solo hay visor en Windows; aquí el mensaje se muestra siempre como texto.
+        let _ = (self.web_rect, self.show_remote);
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -1624,7 +1713,7 @@ impl App {
         } else {
             "Mensaje de ejemplo del modo de demostración."
         };
-        let attachments = if uid == 8 { vec![Attachment { name: "plano-canalizaciones.pdf".into(), data: vec![0; 1_800_000] }, Attachment { name: "mediciones.xlsx".into(), data: vec![0; 42_000] }] } else { Vec::new() };
+        let attachments = if uid == 8 { vec![Attachment { name: "plano-canalizaciones.pdf".into(), data: vec![0; 1_800_000], cid: None }, Attachment { name: "mediciones.xlsx".into(), data: vec![0; 42_000], cid: None }] } else { Vec::new() };
         if let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid) {
             h.seen = true;
         }
@@ -1655,8 +1744,9 @@ fn human_size(bytes: usize) -> String {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
+        self.web_rect = None;
         let mut actions = Vec::new();
         // Supr elimina el mensaje seleccionado, salvo que se esté escribiendo en algún campo.
         if self.compose.is_none() && self.account_dialog.is_none() && self.new_folder.is_none() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -1684,6 +1774,7 @@ impl eframe::App for App {
         self.folders_panel(ctx, &mut actions);
         self.list_panel(ctx, &mut actions);
         self.reader(ctx);
+        self.sync_web(ctx, frame);
         self.compose_window(ctx);
         self.account_window(ctx);
         self.folder_window(ctx);

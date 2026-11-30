@@ -557,6 +557,8 @@ pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
     let (mut plain, mut html, mut attachments) = (None, None, Vec::new());
     collect_parts(&mail, &mut plain, &mut html, &mut attachments);
     let html_source = html.clone().filter(|h| !h.trim().is_empty());
+    // Hay quien manda HTML en la parte de texto: se pasa a texto igual que la parte HTML.
+    let plain = plain.map(|p| if looks_like_html(&p) { html2text::from_read(p.as_bytes(), 100) } else { p });
     let text = match (plain, html) {
         (Some(p), _) if !p.trim().is_empty() => p,
         (_, Some(h)) => html2text::from_read(h.as_bytes(), 100),
@@ -574,6 +576,11 @@ pub fn parse_body(raw: &[u8]) -> Result<Body, String> {
         references: get("References"),
         attachments,
     })
+}
+
+fn looks_like_html(text: &str) -> bool {
+    let start = text.trim_start().to_lowercase();
+    start.starts_with("<!doctype") || start.starts_with("<html") || start.starts_with("<meta") || start.starts_with("<div") || start.starts_with("<p>") || start.starts_with("<p ") || start.starts_with("<table") || text.matches("</").count() >= 3
 }
 
 /// La página que muestra el visor: el HTML del mensaje con sus imágenes incrustadas resueltas y una
@@ -845,6 +852,17 @@ mod tests {
         assert!(page.contains("default-src 'none'"));
         assert!(html_view(&body, true).expect("has html").contains("img-src data: https: http:"));
         assert!(html_view(&Body::default(), false).is_none(), "a text-only message has no page");
+    }
+
+    #[test]
+    fn markup_sent_in_the_text_part_is_read_as_text_not_shown_raw() {
+        let raw = b"From: a@example.com\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n<meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\"><p>Buenas tardes,</p><p>Indicamos acceso a la API</p><img src=\"data:image/png;base64,iVBORw0KGgo=\">\r\n";
+        let body = parse_body(raw).expect("parses");
+        assert!(body.text.contains("Buenas tardes,") && body.text.contains("Indicamos acceso a la API"));
+        assert!(!body.text.contains("<p>") && !body.text.contains("iVBORw0KGgo"), "{}", body.text);
+        // Un texto normal con un signo menor que no se toca.
+        let plain = parse_body(b"From: a@example.com\r\n\r\nprecio < 5 y a > b\r\n").expect("parses");
+        assert_eq!(plain.text, "precio < 5 y a > b");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 mod mail;
 mod model;
 mod signature;
+mod update;
 #[cfg(windows)]
 mod webpane;
 
@@ -38,6 +39,15 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Abrir en otra ventana" => "Open in a new window",
+        "Buscar actualizaciones" => "Check for updates",
+        "Actualización disponible" => "Update available",
+        "Hay una versión nueva de COFI Correo:" => "A new version of COFI Correo is available:",
+        "Actualizar ahora" => "Update now",
+        "Más tarde" => "Later",
+        "Descargando la actualización…" => "Downloading the update…",
+        "Ya tienes la última versión." => "You already have the latest version.",
+        "El programa se cerrará para instalarla; después ábrelo de nuevo." => "The program will close to install it; open it again afterwards.",
         "Firma que se añadirá:" => "Signature that will be added:",
         "Debajo irá el mensaje original, tal como llegó." => "The original message will go below, as it arrived.",
         "Enviado" => "Sent",
@@ -197,6 +207,18 @@ impl Mailbox {
     }
 }
 
+/// Un mensaje abierto en su propia ventana.
+struct OpenMail {
+    id: u64,
+    header: Header,
+    body: Option<Body>,
+}
+
+enum UpdateMsg {
+    Checked(Result<Option<update::Update>, String>),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+
 enum Action {
     Compose,
     Reply { all: bool },
@@ -220,6 +242,8 @@ enum Action {
     Refresh,
     OpenFolder(usize, String),
     OpenMessage(String, u32),
+    OpenWindow(String, u32),
+    CheckUpdate,
     Account(Option<usize>),
     Quit,
 }
@@ -253,6 +277,16 @@ struct App {
     only_unread: bool,
     /// Se pulsó la × del buscador en este fotograma.
     clear_requested: bool,
+    /// Los mensajes abiertos en ventanas propias.
+    windows: Vec<OpenMail>,
+    next_window: u64,
+    update_tx: Sender<UpdateMsg>,
+    update_rx: Receiver<UpdateMsg>,
+    /// La versión nueva que se ofrece instalar.
+    update_offer: Option<update::Update>,
+    update_downloading: bool,
+    /// La comprobación la pidió el usuario: se le dice también si no hay nada nuevo o si falló.
+    update_manual: bool,
     /// El nombre que se está escribiendo para una carpeta nueva.
     new_folder: Option<String>,
     /// Al llegar el cuerpo del mensaje abierto, pasarlo a la ventana de redactar.
@@ -309,6 +343,7 @@ impl App {
             ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
         });
         let cfg = if demo { Config::default() } else { Config::load() };
+        let (update_tx, update_rx) = channel();
         let mut app = Self {
             cfg,
             ctx: ctx.clone(),
@@ -328,6 +363,13 @@ impl App {
             anchor: None,
             only_unread: false,
             clear_requested: false,
+            windows: Vec::new(),
+            next_window: 0,
+            update_tx,
+            update_rx,
+            update_offer: None,
+            update_downloading: false,
+            update_manual: false,
             new_folder: None,
             draft_wanted: false,
             #[cfg(windows)]
@@ -349,6 +391,7 @@ impl App {
         if demo {
             app.load_demo();
         } else {
+            app.check_update(false);
             for (i, account) in app.cfg.accounts.clone().into_iter().enumerate() {
                 let password = load_password(&account.email).unwrap_or_default();
                 let mut mailbox = Mailbox::open(&ctx, account.clone(), password);
@@ -384,6 +427,146 @@ impl App {
             }
             let _ = mailbox.tx.send(cmd);
         }
+    }
+
+    /// Pregunta en segundo plano si hay una versión nueva publicada.
+    fn check_update(&mut self, manual: bool) {
+        self.update_manual = manual;
+        let (tx, ctx) = (self.update_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Checked(update::check(VERSION)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.update_rx.try_recv() {
+            match message {
+                UpdateMsg::Checked(Ok(Some(offer))) => self.update_offer = Some(offer),
+                UpdateMsg::Checked(Ok(None)) => {
+                    if self.update_manual {
+                        self.notice = Some("Ya tienes la última versión.");
+                    }
+                }
+                // Al arrancar, un fallo de la comprobación no molesta; pedida a mano, se dice.
+                UpdateMsg::Checked(Err(e)) => {
+                    if self.update_manual {
+                        self.error = Some(e);
+                    }
+                }
+                UpdateMsg::Downloaded(Ok(path)) => match update::install(&path) {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        self.update_downloading = false;
+                        self.error = Some(e);
+                    }
+                },
+                UpdateMsg::Downloaded(Err(e)) => {
+                    self.update_downloading = false;
+                    self.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(offer) = self.update_offer.clone() else { return };
+        let mut later = false;
+        let mut start = false;
+        egui::Window::new(self.t("Actualización disponible")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("{} {} (instalada: {VERSION})", self.t("Hay una versión nueva de COFI Correo:"), offer.version));
+            ui.label(RichText::new(self.t("El programa se cerrará para instalarla; después ábrelo de nuevo.")).size(12.0).color(MUTED));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if self.update_downloading {
+                    ui.add(egui::Spinner::new());
+                    ui.label(self.t("Descargando la actualización…"));
+                } else {
+                    let button = egui::Button::new(RichText::new(self.t("Actualizar ahora")).color(Color32::WHITE).strong()).fill(ACCENT);
+                    if ui.add(button).clicked() {
+                        start = true;
+                    }
+                    if ui.button(self.t("Más tarde")).clicked() {
+                        later = true;
+                    }
+                }
+            });
+        });
+        if start {
+            self.update_downloading = true;
+            let (tx, ctx) = (self.update_tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(UpdateMsg::Downloaded(update::download(&offer)));
+                ctx.request_repaint();
+            });
+        } else if later {
+            self.update_offer = None;
+        }
+    }
+
+    /// Las ventanas de los mensajes abiertos aparte: asunto, remitente y texto, con su botón de imprimir.
+    fn mail_windows(&mut self, ctx: &egui::Context) {
+        let mut windows = std::mem::take(&mut self.windows);
+        let mut print: Option<usize> = None;
+        let mut keep = vec![true; windows.len()];
+        for (index, mail) in windows.iter().enumerate() {
+            let subject = if mail.header.subject.is_empty() { self.t("(sin asunto)").to_string() } else { mail.header.subject.clone() };
+            let viewport = egui::ViewportBuilder::default().with_title(subject.clone()).with_inner_size([820.0, 640.0]).with_min_inner_size([420.0, 300.0]);
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("correo", mail.id)), viewport, |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    keep[index] = false;
+                }
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(22, 16))).show(ctx, |ui| {
+                    ui.label(RichText::new(&subject).size(19.0).strong().color(NAVY));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&mail.header.from_name).strong());
+                        ui.label(RichText::new(format!("<{}>", mail.header.from_addr)).color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(format_date(mail.header.timestamp, true)).color(MUTED).size(12.0)));
+                    });
+                    ui.label(RichText::new(format!("{}: {}", self.t("Para"), mail.header.to)).color(MUTED).size(12.0));
+                    let Some(body) = &mail.body else {
+                        ui.separator();
+                        ui.label(RichText::new(self.t("Cargando…")).color(MUTED));
+                        return;
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button(format!("📄 {}", self.t("Imprimir"))).on_hover_text(self.t("Ver en el navegador")).clicked() {
+                            print = Some(index);
+                        }
+                        for a in body.attachments.iter().filter(|a| a.cid.is_none()) {
+                            ui.label(RichText::new(format!("📎 {} ({})", a.name, human_size(a.data.len()))).size(12.0).color(MUTED));
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
+                    });
+                });
+            });
+        }
+        if let Some(mail) = print.and_then(|i| windows.get(i)) {
+            if let Some(body) = &mail.body {
+                self.print_message(&mail.header, body);
+            }
+        }
+        let mut keep = keep.into_iter();
+        windows.retain(|_| keep.next().unwrap_or(true));
+        // Las abiertas durante este fotograma se conservan.
+        windows.append(&mut self.windows);
+        self.windows = windows;
+    }
+
+    /// Abre el mensaje en el navegador con sus imágenes incrustadas y el diálogo de imprimir.
+    fn print_message(&mut self, h: &Header, b: &Body) {
+        let meta = [(self.t("De"), format!("{} <{}>", h.from_name, h.from_addr)), (self.t("Para"), b.to.clone()), (self.t("CC"), b.cc.clone()), (self.t("Enviado"), format_date(h.timestamp, true))];
+        let html = b.html.as_ref().map(|html| {
+            let mut html = html.clone();
+            for image in quote_inline(b) {
+                html = html.replace(&format!("cid:{}", image.cid), &format!("data:{};base64,{}", image.mime, mail::base64_text(&image.data)));
+            }
+            html
+        });
+        self.open_page(&h.subject, &meta, html.as_deref(), &b.text);
     }
 
     /// La firma que le toca a un mensaje enviado desde esa cuenta.
@@ -461,11 +644,13 @@ impl App {
     fn open_page(&mut self, title: &str, meta: &[(&str, String)], html: Option<&str>, text: &str) {
         let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let rows: String = meta.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("<tr><td style=\"color:#666;padding-right:12px\">{}</td><td>{}</td></tr>", esc(k), esc(v))).collect();
+        // Solo corre el script propio (el que abre el diálogo de imprimir): lleva una marca que el correo no conoce.
+        let nonce = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ (std::process::id() as u128) << 64);
         let content = match html {
             Some(html) => html.to_string(),
             None => format!("<pre style=\"white-space:pre-wrap;font:14px/1.5 sans-serif\">{}</pre>", esc(text)),
         };
-        let page = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'\"><title>{t}</title><div style=\"font:14px sans-serif;border-bottom:1px solid #ccc;margin-bottom:14px;padding-bottom:10px\"><h2 style=\"margin:0 0 8px\">{t}</h2><table>{rows}</table></div>{content}", t = esc(title));
+        let page = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'nonce-{nonce}'; object-src 'none'\"><title>{t}</title><script nonce=\"{nonce}\">window.addEventListener('load',function(){{setTimeout(function(){{window.print()}},500)}})</script><div style=\"font:14px sans-serif;border-bottom:1px solid #ccc;margin-bottom:14px;padding-bottom:10px\"><h2 style=\"margin:0 0 8px\">{t}</h2><table>{rows}</table></div>{content}", t = esc(title));
         let dir = std::env::temp_dir().join("cofi-correo");
         let path = dir.join("mensaje.html");
         let result = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, page)).map_err(|e| e.to_string()).and_then(|()| open::that(&path).map_err(|e| e.to_string()));
@@ -604,6 +789,9 @@ impl App {
                     }
                 }
                 Event::Body(body) => {
+                    for window in self.windows.iter_mut().filter(|w| w.body.is_none() && w.header.uid == body.uid) {
+                        window.body = Some((*body).clone());
+                    }
                     if here && self.selected == Some(body.uid) {
                         let folder = self.selected_folder.clone();
                         if let Some(h) = self.messages.iter_mut().find(|h| h.uid == body.uid && h.folder == folder) {
@@ -808,10 +996,23 @@ impl App {
             }
             Action::Print => {
                 if let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) {
-                    let meta = [(self.t("De"), format!("{} <{}>", h.from_name, h.from_addr)), (self.t("Para"), b.to.clone()), (self.t("CC"), b.cc.clone()), ("", format_date(h.timestamp, true))];
-                    let meta: Vec<(&str, String)> = meta.into_iter().map(|(k, v)| (if k.is_empty() { "·" } else { k }, v)).collect();
-                    self.open_page(&h.subject, &meta, b.html.as_deref(), &b.text);
+                    self.print_message(&h, &b);
                 }
+            }
+            Action::OpenWindow(folder, uid) => {
+                let Some(header) = self.messages.iter().find(|h| h.uid == uid && h.folder == folder).cloned() else { return };
+                let loaded = self.body.clone().filter(|_| self.selected == Some(uid) && self.selected_folder == folder);
+                let fetch = loaded.is_none() && !self.demo;
+                self.next_window += 1;
+                self.windows.push(OpenMail { id: self.next_window, header, body: loaded });
+                if let (true, Some(account)) = (fetch, self.current.as_ref().map(|(a, _)| *a)) {
+                    self.send(account, Cmd::FetchBody(folder, uid));
+                }
+            }
+            Action::CheckUpdate => {
+                self.error = None;
+                self.notice = None;
+                self.check_update(true);
             }
             Action::Refresh => {
                 if self.demo {
@@ -914,6 +1115,10 @@ impl App {
                     }
                     if !self.boxes.is_empty() {
                         ui.separator();
+                    }
+                    if ui.add_enabled(!self.demo, egui::Button::new(self.t("Buscar actualizaciones"))).clicked() {
+                        actions.push(Action::CheckUpdate);
+                        ui.close_menu();
                     }
                     if ui.add_enabled(!self.demo && self.current.is_some(), egui::Button::new(self.t("Nueva carpeta…"))).clicked() {
                         actions.push(Action::NewFolder);
@@ -1223,6 +1428,9 @@ impl App {
                             actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
                         }
                     }
+                    if response.double_clicked() {
+                        actions.push(Action::OpenWindow(h.folder.clone(), h.uid));
+                    }
                     response.context_menu(|ui| {
                         // Con varios seleccionados, el menú actúa sobre todos ellos.
                         if marked && self.marked.len() > 1 {
@@ -1244,6 +1452,10 @@ impl App {
                         }
                         if ui.button(self.t("Abrir")).clicked() {
                             actions.push(Action::OpenMessage(h.folder.clone(), h.uid));
+                            ui.close_menu();
+                        }
+                        if ui.button(self.t("Abrir en otra ventana")).clicked() {
+                            actions.push(Action::OpenWindow(h.folder.clone(), h.uid));
                             ui.close_menu();
                         }
                         if ui.button(self.t(if h.seen { "Marcar como no leído" } else { "Marcar como leído" })).clicked() {
@@ -1388,7 +1600,7 @@ impl App {
     /// hija que tapa lo que haya debajo, así que se esconde mientras hay un diálogo o un menú abierto.
     #[cfg(windows)]
     fn sync_web(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let covered = self.account_dialog.is_some() || self.new_folder.is_some() || ctx.memory(|m| m.any_popup_open());
+        let covered = self.update_offer.is_some() || self.account_dialog.is_some() || self.new_folder.is_some() || ctx.memory(|m| m.any_popup_open());
         let (Some(rect), Some(body), false) = (self.web_rect, self.body.as_ref(), covered) else {
             if let Some(web) = &mut self.web {
                 web.hide();
@@ -1936,6 +2148,7 @@ fn human_size(bytes: usize) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_update(ctx);
         self.web_rect = None;
         let mut actions = Vec::new();
         // Supr elimina el mensaje seleccionado, salvo que se esté escribiendo en algún campo.
@@ -1976,6 +2189,8 @@ impl eframe::App for App {
         self.compose_window(ctx);
         self.account_window(ctx);
         self.folder_window(ctx);
+        self.update_window(ctx);
+        self.mail_windows(ctx);
         for action in actions {
             self.apply(action, ctx);
         }

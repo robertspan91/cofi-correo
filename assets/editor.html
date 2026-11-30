@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{NONCE}}'; style-src 'unsafe-inline'; img-src data: blob:">
+<meta name="color-scheme" content="only light">
+<style>
+html{color-scheme:only light;background:#fff;color:#1e262c;height:100%}
+body{margin:0;height:100%;display:flex;flex-direction:column;font-family:'Segoe UI',Arial,sans-serif;font-size:14px}
+#bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:3px;padding:5px 6px;background:#f1f5f7;border-bottom:1px solid #c5ced3;user-select:none}
+#bar select,#bar button{height:26px;border:1px solid #c5ced3;border-radius:4px;background:#fff;color:#184050;font:13px 'Segoe UI',Arial,sans-serif;cursor:pointer}
+#bar button{min-width:28px;padding:0 6px}
+#bar button:hover,#bar select:hover{border-color:#2098c8;background:#e4f3fa}
+#bar .sep{width:1px;height:20px;background:#c5ced3;margin:0 4px}
+#bar label{display:inline-flex;align-items:center;gap:3px;height:24px;padding:0 5px;border:1px solid #c5ced3;border-radius:4px;background:#fff;color:#184050;font-size:13px;cursor:pointer}
+#bar input[type=color]{width:20px;height:18px;padding:0;border:0;background:none;cursor:pointer}
+#bar input[type=file]{display:none}
+#ed{flex:1;overflow:auto;padding:12px 14px;outline:none;overflow-wrap:anywhere}
+#ed img{max-width:100%;height:auto}
+#ed blockquote{margin:8px 0 8px 4px;padding-left:10px;border-left:2px solid #c5ced3;color:#555}
+#ed.over{background:#e4f3fa}
+</style>
+</head>
+<body>
+<div id="bar">
+  <select id="font" data-tip="font"></select>
+  <select id="size" data-tip="size"></select>
+  <span class="sep"></span>
+  <button data-cmd="bold" data-tip="bold"><b>N</b></button>
+  <button data-cmd="italic" data-tip="italic"><i>K</i></button>
+  <button data-cmd="underline" data-tip="underline"><u>S</u></button>
+  <button data-cmd="strikeThrough" data-tip="strike"><s>ab</s></button>
+  <span class="sep"></span>
+  <label data-tip="color"><span style="font-weight:700">A</span><input type="color" id="color" value="#184050"></label>
+  <label data-tip="mark"><span style="background:#ffe45c;padding:0 3px">ab</span><input type="color" id="mark" value="#ffe45c"></label>
+  <span class="sep"></span>
+  <button data-cmd="insertUnorderedList" data-tip="bullets">&bull;&nbsp;&mdash;</button>
+  <button data-cmd="insertOrderedList" data-tip="numbers">1.&nbsp;&mdash;</button>
+  <button data-cmd="outdent" data-tip="outdent">&larr;</button>
+  <button data-cmd="indent" data-tip="indent">&rarr;</button>
+  <span class="sep"></span>
+  <button data-cmd="justifyLeft" data-tip="left">&#8676;</button>
+  <button data-cmd="justifyCenter" data-tip="center">&harr;</button>
+  <button data-cmd="justifyRight" data-tip="right">&#8677;</button>
+  <span class="sep"></span>
+  <label data-tip="image"><span data-text="image"></span><input type="file" id="pick" accept="image/*" multiple></label>
+  <button data-cmd="removeFormat" data-tip="clear" data-text="clear"></button>
+</div>
+<div id="ed" contenteditable="true" spellcheck="true" data-initial="{{BODY}}"></div>
+<script nonce="{{NONCE}}">
+(function () {
+  'use strict';
+  var es = document.documentElement.lang !== 'en';
+  var words = {
+    font: ['Fuente', 'Font'], size: ['Tamaño', 'Size'], bold: ['Negrita (Ctrl+B)', 'Bold (Ctrl+B)'],
+    italic: ['Cursiva (Ctrl+I)', 'Italic (Ctrl+I)'], underline: ['Subrayado (Ctrl+U)', 'Underline (Ctrl+U)'],
+    strike: ['Tachado', 'Strikethrough'], color: ['Color del texto', 'Text colour'], mark: ['Resaltado', 'Highlight'],
+    bullets: ['Lista con viñetas', 'Bulleted list'], numbers: ['Lista numerada', 'Numbered list'],
+    outdent: ['Reducir sangría', 'Decrease indent'], indent: ['Aumentar sangría', 'Increase indent'],
+    left: ['Alinear a la izquierda', 'Align left'], center: ['Centrar', 'Centre'], right: ['Alinear a la derecha', 'Align right'],
+    image: ['Imagen…', 'Picture…'], clear: ['Quitar formato', 'Clear formatting']
+  };
+  function word(key) { return words[key][es ? 0 : 1]; }
+  var ed = document.getElementById('ed');
+  var fonts = ['Segoe UI', 'Arial', 'Calibri', 'Verdana', 'Tahoma', 'Georgia', 'Times New Roman', 'Courier New'];
+  var sizes = [['1', '8'], ['2', '10'], ['3', '12'], ['4', '14'], ['5', '18'], ['6', '24'], ['7', '36']];
+  var maxFile = 25 * 1024 * 1024;
+
+  function post(message) {
+    if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage(JSON.stringify(message)); }
+  }
+  var timer = null;
+  function sync() {
+    timer = null;
+    post({ t: 'html', v: ed.innerHTML });
+  }
+  function changed() {
+    if (timer === null) { timer = setTimeout(sync, 150); }
+  }
+  function run(cmd, value) {
+    ed.focus();
+    document.execCommand(cmd, false, value === undefined ? null : value);
+    changed();
+  }
+
+  // Las etiquetas de la barra y sus listas.
+  Array.prototype.forEach.call(document.querySelectorAll('[data-tip]'), function (el) { el.title = word(el.dataset.tip); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-text]'), function (el) { el.textContent = word(el.dataset.text); });
+  function fill(id, first, options) {
+    var select = document.getElementById(id);
+    var head = document.createElement('option');
+    head.value = '';
+    head.textContent = first;
+    select.appendChild(head);
+    options.forEach(function (o) {
+      var option = document.createElement('option');
+      option.value = o[0];
+      option.textContent = o[1];
+      if (id === 'font') { option.style.fontFamily = o[0]; }
+      select.appendChild(option);
+    });
+    return select;
+  }
+  fill('font', word('font'), fonts.map(function (f) { return [f, f]; })).addEventListener('change', function () {
+    if (this.value) { run('fontName', this.value); }
+    this.value = '';
+  });
+  fill('size', word('size'), sizes).addEventListener('change', function () {
+    if (this.value) { run('fontSize', this.value); }
+    this.value = '';
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('button[data-cmd]'), function (button) {
+    // Sin perder la selección al pulsar.
+    button.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    button.addEventListener('click', function () { run(button.dataset.cmd); });
+  });
+  document.getElementById('color').addEventListener('input', function () { run('foreColor', this.value); });
+  document.getElementById('mark').addEventListener('input', function () { run('hiliteColor', this.value); });
+
+  // Imágenes: van dentro del mensaje; las muy grandes se reducen antes.
+  function insertImage(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var image = new Image();
+      image.onload = function () {
+        var src = reader.result;
+        var limit = 1400;
+        if (image.width > limit || file.size > 600000) {
+          var scale = Math.min(1, limit / image.width);
+          var canvas = document.createElement('canvas');
+          canvas.width = Math.round(image.width * scale);
+          canvas.height = Math.round(image.height * scale);
+          var context = canvas.getContext('2d');
+          context.fillStyle = '#fff';
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          src = canvas.toDataURL('image/jpeg', 0.86);
+        }
+        var shown = Math.min(image.width, 640);
+        ed.focus();
+        document.execCommand('insertHTML', false, '<img src="' + src + '" width="' + shown + '" style="max-width:100%;height:auto">');
+        changed();
+      };
+      image.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  }
+  // Lo que no es imagen se adjunta.
+  function attach(file) {
+    if (file.size > maxFile) { post({ t: 'big', n: file.name }); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var result = String(reader.result);
+      post({ t: 'file', n: file.name, d: result.slice(result.indexOf(',') + 1) });
+    };
+    reader.readAsDataURL(file);
+  }
+  function take(files) {
+    Array.prototype.forEach.call(files, function (file) {
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(file.type)) { insertImage(file); } else { attach(file); }
+    });
+  }
+  document.getElementById('pick').addEventListener('change', function () {
+    take(this.files);
+    this.value = '';
+  });
+  document.addEventListener('dragover', function (e) { e.preventDefault(); ed.classList.add('over'); });
+  document.addEventListener('dragleave', function () { ed.classList.remove('over'); });
+  document.addEventListener('drop', function (e) {
+    e.preventDefault();
+    ed.classList.remove('over');
+    if (e.dataTransfer && e.dataTransfer.files.length) { take(e.dataTransfer.files); }
+  });
+  ed.addEventListener('paste', function (e) {
+    var files = e.clipboardData ? e.clipboardData.files : [];
+    if (files.length) {
+      e.preventDefault();
+      take(files);
+    }
+  });
+  ed.addEventListener('input', changed);
+  window.addEventListener('blur', function () {
+    if (timer !== null) { clearTimeout(timer); }
+    sync();
+  });
+
+  // El contenido de partida llega en base64 (UTF-8).
+  var initial = ed.dataset.initial;
+  ed.removeAttribute('data-initial');
+  if (initial) {
+    var raw = atob(initial);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+    ed.innerHTML = new TextDecoder('utf-8').decode(bytes);
+  }
+  if (!ed.innerHTML.trim()) { ed.innerHTML = '<div><br></div>'; }
+  document.execCommand('styleWithCSS', false, true);
+  document.execCommand('defaultParagraphSeparator', false, 'div');
+  ed.focus();
+  post({ t: 'ready' });
+})();
+</script>
+</body>
+</html>

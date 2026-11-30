@@ -488,6 +488,20 @@ pub fn draft_text(account: &Account, out: &Outgoing) -> Vec<u8> {
         }
     }
     text.push_str(&format!("Subject: {}\r\nDate: {}\r\n", word(out.subject.trim()), chrono::Local::now().to_rfc2822()));
+    if let Some(html) = &out.body_html {
+        // Con formato: el borrador se guarda en HTML, en base64 para no pasar de la longitud de línea.
+        let mut html = html.clone();
+        if !out.quote.trim().is_empty() {
+            html.push_str(&format!("<blockquote>{}</blockquote>", plain_to_html(out.quote.trim())));
+        }
+        text.push_str("MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(html);
+        for chunk in encoded.as_bytes().chunks(76) {
+            text.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            text.push_str("\r\n");
+        }
+        return text.into_bytes();
+    }
     text.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
     let body = if out.quote.trim().is_empty() { out.body.clone() } else { format!("{}\n\n{}", out.body.trim_end(), out.quote.trim()) };
     text.push_str(&body.replace("\r\n", "\n").replace('\n', "\r\n"));
@@ -701,10 +715,24 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
         let refs = if out.references.is_empty() { out.in_reply_to.clone() } else { format!("{} {}", out.references, out.in_reply_to) };
         builder = builder.references(refs);
     }
+    // Las imágenes puestas en el texto viajan incrustadas, no como datos dentro del HTML.
+    let with_images;
+    let out = match &out.body_html {
+        Some(html) => {
+            let (html, images) = extract_inline(html);
+            let mut copy = out.clone();
+            copy.body_html = Some(html);
+            copy.quote_inline.extend(images);
+            with_images = copy;
+            &with_images
+        }
+        None => out,
+    };
     let plain = plain_text(out);
     let octet = ContentType::parse("application/octet-stream").map_err(err)?;
     let no_signature = Signature::default();
-    let signature = out.signature.as_ref().or(out.quote_html.as_ref().map(|_| &no_signature));
+    let formatted = out.quote_html.is_some() || out.body_html.is_some();
+    let signature = out.signature.as_ref().or(formatted.then_some(&no_signature));
     let Some(signature) = signature else {
         // Sin firma ni original con formato: solo texto.
         if out.attachments.is_empty() {
@@ -737,6 +765,51 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
     builder.multipart(content).map_err(err)
 }
 
+/// Saca del HTML las imágenes que van como datos (`src="data:image/…;base64,…"`) y las deja como
+/// partes incrustadas, referidas por `cid:`: muchos programas de correo no muestran las primeras.
+pub fn extract_inline(html: &str) -> (String, Vec<Inline>) {
+    const MARK: &str = "src=\"data:image/";
+    let mut result = String::with_capacity(html.len().min(1 << 20));
+    let mut images = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find(MARK) {
+        let value = &rest[at + 5..];
+        let Some(end) = value.find('"') else { break };
+        let uri = &value[..end];
+        let parsed = uri.strip_prefix("data:").and_then(|u| u.split_once(";base64,")).and_then(|(mime, data)| {
+            let known = matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
+            known.then(|| (mime.to_string(), bytes))
+        });
+        result.push_str(&rest[..at]);
+        match parsed {
+            Some((mime, data)) => {
+                let n = images.len() + 1;
+                let cid = format!("imagen{n}@cofi-correo");
+                let name = format!("imagen{n}.{}", mime.trim_start_matches("image/").replace("jpeg", "jpg"));
+                result.push_str(&format!("src=\"cid:{cid}\""));
+                images.push(Inline { cid, name, mime, data });
+            }
+            // Lo que no se entiende se deja como estaba.
+            None => result.push_str(&rest[at..at + 5 + end + 1]),
+        }
+        rest = &value[end + 1..];
+    }
+    result.push_str(rest);
+    (result, images)
+}
+
+/// Lo escrito en el editor, en texto sin formato.
+pub fn html_to_plain(html: &str) -> String {
+    let (html, _) = extract_inline(html);
+    clean_text(&html2text::from_read(html.as_bytes(), 100))
+}
+
+/// Un texto sin formato como HTML, para empezar a editarlo.
+pub fn plain_to_html(text: &str) -> String {
+    text.trim_end().lines().map(|line| format!("<div>{}</div>", if line.trim().is_empty() { "<br>".to_string() } else { crate::signature::escape(line) })).collect()
+}
+
 pub fn base64_text(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
@@ -759,7 +832,8 @@ pub fn plain_text(out: &Outgoing) -> String {
 /// El mensaje en HTML: lo escrito, la firma y lo citado como cita.
 pub fn html_text(out: &Outgoing, signature: &Signature) -> String {
     let lines = |text: &str| text.trim_end().lines().map(crate::signature::escape).collect::<Vec<_>>().join("<br>");
-    let mut html = format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#1e262c\">{}</div>{}", lines(&out.body), signature.html);
+    let written = out.body_html.clone().unwrap_or_else(|| lines(&out.body));
+    let mut html = format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#1e262c\">{written}</div>{}", signature.html);
     if let Some(original) = &out.quote_html {
         // El mensaje original, tal como llegó, debajo de lo escrito y de la firma.
         html.push_str(&format!("<div style=\"border-top:1px solid #c5ced3;margin-top:16px;padding-top:10px\">{original}</div>"));
@@ -828,6 +902,26 @@ mod tests {
         let cids: Vec<&str> = body.attachments.iter().filter_map(|a| a.cid.as_deref()).collect();
         assert!(cids.contains(&"cofi-logo") && cids.contains(&"cofi-qr"), "{cids:?}");
         assert!(body.attachments.iter().any(|a| a.name == "nota.txt" && a.cid.is_none()));
+    }
+
+    #[test]
+    fn a_formatted_message_keeps_its_formatting_and_sends_its_pictures_as_inline_parts() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        let picture = base64_text(b"\x89PNG-datos");
+        let written = format!("<div>Hola <b style=\"color:#c00\">Ana</b></div><img src=\"data:image/png;base64,{picture}\" width=\"200\"><img src=\"data:text/html;base64,AAAA\">");
+        let out = Outgoing { to: "a@example.com".into(), body: html_to_plain(&written), body_html: Some(written), ..Outgoing::default() };
+        let body = parse_body(&build_message(&account, &out).expect("builds").formatted()).expect("parses");
+        assert!(body.text.contains("Hola") && body.text.contains("Ana"));
+        let html = body.html.expect("has an html part");
+        assert!(html.contains("<b style=\"color:#c00\">Ana</b>"), "{html}");
+        assert!(html.contains("src=\"cid:imagen1@cofi-correo\"") && !html.contains("data:image/png"), "{html}");
+        assert!(html.contains("data:text/html"), "what is not a picture stays as written");
+        let inline: Vec<&Attachment> = body.attachments.iter().filter(|a| a.cid.is_some()).collect();
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].data, b"\x89PNG-datos");
+        // El borrador conserva el formato.
+        let draft = parse_body(&draft_text(&account, &out)).expect("draft parses");
+        assert!(draft.html.is_some_and(|h| h.contains("<b style=\"color:#c00\">Ana</b>")));
     }
 
     #[test]

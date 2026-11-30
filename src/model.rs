@@ -265,6 +265,8 @@ pub struct Outgoing {
     pub quote_inline: Vec<Inline>,
     pub subject: String,
     pub body: String,
+    /// Lo escrito con formato (HTML del editor); `body` lleva entonces su versión en texto.
+    pub body_html: Option<String>,
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<(String, Vec<u8>)>,

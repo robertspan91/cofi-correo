@@ -99,6 +99,7 @@ fn english(es: &'static str) -> &'static str {
         "Responder" => "Reply",
         "Responder\na todos" => "Reply\nall",
         "Reenviar" => "Forward",
+        "Demasiado grande para adjuntarlo" => "Too large to attach",
         "Responder a todos" => "Reply all",
         "Eliminar" => "Delete",
         "Marcar\nno leído" => "Mark\nunread",
@@ -176,6 +177,86 @@ struct Compose {
     signed_for: Option<usize>,
     /// Las imágenes de la firma, para enseñarla en la ventana.
     signature_images: Vec<egui::TextureHandle>,
+    /// El editor con formato.
+    #[cfg(windows)]
+    editor: Option<webpane::Editor>,
+    /// El editor no pudo crearse: se escribe en texto sin formato.
+    editor_failed: bool,
+    /// Enviar (o guardar el borrador, si `true`) en ese instante: deja al editor entregar lo último escrito.
+    due: Option<(std::time::Instant, bool)>,
+}
+
+/// La página del editor con formato, con su contenido de partida.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn editor_page(english: bool, initial: &str) -> String {
+    let nonce = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) ^ (std::process::id() as u128) << 64);
+    include_str!("../assets/editor.html").replace("{{LANG}}", if english { "en" } else { "es" }).replace("{{NONCE}}", &nonce).replace("{{BODY}}", &mail::base64_text(initial.as_bytes()))
+}
+
+impl Compose {
+    /// Coloca el editor con formato en `rect` (o lo esconde) y recoge lo escrito. Devuelve un aviso, si lo hay.
+    #[cfg(windows)]
+    fn edit(&mut self, ctx: &egui::Context, rect: Option<egui::Rect>, title: &str, english: bool) -> Option<String> {
+        if self.editor_failed {
+            return None;
+        }
+        if self.editor.is_none() {
+            let initial = self.out.body_html.clone().unwrap_or_else(|| mail::plain_to_html(&self.out.body));
+            match webpane::Editor::for_window_titled(title, &editor_page(english, &initial)) {
+                // La ventana se crea al terminar el primer fotograma; se vuelve a intentar en el siguiente.
+                None => {
+                    ctx.request_repaint();
+                    return None;
+                }
+                Some(Ok(editor)) => self.editor = Some(editor),
+                Some(Err(_)) => {
+                    self.editor_failed = true;
+                    return None;
+                }
+            }
+        }
+        // Un menú desplegable de la ventana quedaría tapado por el editor.
+        let covered = ctx.memory(|m| m.any_popup_open());
+        let scale = ctx.pixels_per_point();
+        let placed = {
+            let editor = self.editor.as_mut()?;
+            match rect.filter(|_| !covered) {
+                Some(rect) => editor.place([rect.min.x * scale, rect.min.y * scale, rect.width() * scale, rect.height() * scale]).is_ok(),
+                None => {
+                    editor.hide();
+                    true
+                }
+            }
+        };
+        if !placed {
+            self.editor = None;
+            self.editor_failed = true;
+            return None;
+        }
+        let editor = self.editor.as_ref()?;
+        // Un clic en el resto de la ventana le quita el teclado al editor.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            editor.release_focus();
+        }
+        let edited = editor.take();
+        if let Some(html) = edited.html {
+            self.out.body = mail::html_to_plain(&html);
+            self.out.body_html = Some(html);
+        }
+        self.out.attachments.extend(edited.files);
+        edited.too_big.first().cloned()
+    }
+
+    #[cfg(not(windows))]
+    fn edit(&mut self, _ctx: &egui::Context, _rect: Option<egui::Rect>, _title: &str, _english: bool) -> Option<String> {
+        self.editor_failed = true;
+        None
+    }
+
+    /// Hay editor con formato (o lo habrá en cuanto exista la ventana).
+    fn rich(&self) -> bool {
+        cfg!(windows) && !self.editor_failed
+    }
 }
 
 /// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
@@ -710,7 +791,7 @@ impl App {
     fn compose_from_draft(&mut self) {
         let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
         let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-        let out = Outgoing { to: b.to.clone(), cc: b.cc.clone(), subject: h.subject.clone(), body: b.text.clone(), ..Outgoing::default() };
+        let out = Outgoing { to: b.to.clone(), cc: b.cc.clone(), subject: h.subject.clone(), body: b.text.clone(), body_html: b.html.clone(), ..Outgoing::default() };
         self.compose = Some(Compose { from, out, draft: Some((h.folder.clone(), h.uid)), ..Compose::default() });
     }
 
@@ -934,7 +1015,7 @@ impl App {
             String::new()
         };
         let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-        let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(h, b).trim_start().to_string(), quote_html: self.quote_html(h, b), quote_inline: quote_inline(b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+        let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), body_html: None, quote: self.quote(h, b).trim_start().to_string(), quote_html: self.quote_html(h, b), quote_inline: quote_inline(b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
         self.compose = Some(Compose { from, out, ..Compose::default() });
     }
 
@@ -1802,12 +1883,69 @@ impl App {
         // Redactar va en su propia ventana, que se mueve y se agranda como cualquier otra.
         let title = self.t("Mensaje nuevo");
         let mut dropped = Vec::new();
+        let mut editor_rect = None;
+        let english = self.cfg.lang == Lang::En;
+        let mut warning = None;
         let viewport = egui::ViewportBuilder::default().with_title(title).with_inner_size([860.0, 720.0]).with_min_inner_size([560.0, 460.0]);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("redactar"), viewport, |ctx, _class| {
             if ctx.input(|i| i.viewport().close_requested()) {
                 open = false;
             }
             dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            egui::TopBottomPanel::bottom("compose-bottom").show_separator_line(false).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(14, 10))).show(ctx, |ui| {
+            // Lo citado va aparte: al enviar queda debajo de la firma.
+            if !compose.out.quote.is_empty() {
+                egui::CollapsingHeader::new(self.t("Texto citado")).id_salt("compose-quote").show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("compose-quote-scroll").max_height(140.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut compose.out.quote).desired_width(f32::INFINITY).desired_rows(5));
+                    });
+                });
+            }
+            // La firma, tal como irá al final de lo escrito.
+            if let Some(signature) = &compose.out.signature {
+                ui.separator();
+                ui.label(RichText::new(self.t("Firma que se añadirá:")).size(11.5).color(MUTED));
+                ui.horizontal(|ui| {
+                    if let Some(logo) = compose.signature_images.first() {
+                        let size = logo.size_vec2();
+                        ui.image((logo.id(), vec2(130.0, size.y * 130.0 / size.x)));
+                        ui.add_space(6.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (n, line) in signature.plain.lines().filter(|l| l.trim() != "--" && !l.contains("http")).take(6).enumerate() {
+                            let text = RichText::new(line).size(if n == 0 { 13.5 } else { 11.5 }).color(if n == 0 { NAVY } else { MUTED });
+                            ui.label(if n == 0 { text.strong() } else { text });
+                        }
+                    });
+                    if let Some(qr) = compose.signature_images.get(1) {
+                        ui.add_space(6.0);
+                        ui.image((qr.id(), vec2(70.0, 70.0)));
+                    }
+                });
+            }
+            if compose.out.quote_html.is_some() {
+                ui.label(RichText::new(self.t("Debajo irá el mensaje original, tal como llegó.")).size(11.5).color(MUTED));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = if compose.sending { self.t("Enviando…") } else { self.t("Enviar") };
+                let button = egui::Button::new(RichText::new(format!("➡ {label}")).color(Color32::WHITE).strong()).fill(ACCENT);
+                if ui.add_enabled(!compose.sending && !self.demo, button).clicked() {
+                    send = true;
+                }
+                if ui.add_enabled(!compose.sending && !self.demo, egui::Button::new(self.t("Guardar borrador"))).clicked() {
+                    save_draft = true;
+                }
+                let receipt = self.t("Pedir confirmación de lectura");
+                ui.checkbox(&mut compose.out.receipt, receipt);
+                let mut signed = !compose.no_signature;
+                let label = self.t("Incluir la firma");
+                if ui.checkbox(&mut signed, label).changed() {
+                    compose.no_signature = !signed;
+                }
+            });
+            });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(14, 12))).show(ctx, |ui| {
             egui::Grid::new("compose-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 if self.boxes.len() > 1 {
@@ -1877,7 +2015,8 @@ impl App {
                     let subject = compose.out.subject.clone();
                     let text = mail::plain_text(&compose.out);
                     // Con firma se ve como saldrá; sus imágenes van incrustadas en la página.
-                    let html = compose.out.signature.as_ref().map(|signature| {
+                    let unsigned = Signature::default();
+                    let html = compose.out.signature.as_ref().or(compose.out.body_html.as_ref().map(|_| &unsigned)).map(|signature| {
                         let mut html = mail::html_text(&compose.out, signature);
                         for image in &signature.inline {
                             html = html.replace(&format!("cid:{}", image.cid), &format!("data:{};base64,{}", image.mime, mail::base64_text(&image.data)));
@@ -1906,63 +2045,37 @@ impl App {
                     compose.out.attachments.remove(i);
                 }
             });
-            egui::ScrollArea::vertical().id_salt("compose-body").max_height(300.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut compose.out.body).desired_width(f32::INFINITY).desired_rows(if compose.out.quote.is_empty() { 15 } else { 9 }));
-            });
-            // Lo citado va aparte: al enviar queda debajo de la firma.
-            if !compose.out.quote.is_empty() {
-                egui::CollapsingHeader::new(self.t("Texto citado")).id_salt("compose-quote").show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("compose-quote-scroll").max_height(140.0).show(ui, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut compose.out.quote).desired_width(f32::INFINITY).desired_rows(5));
-                    });
-                });
-            }
-            // La firma, tal como irá al final de lo escrito.
-            if let Some(signature) = &compose.out.signature {
-                ui.separator();
-                ui.label(RichText::new(self.t("Firma que se añadirá:")).size(11.5).color(MUTED));
-                ui.horizontal(|ui| {
-                    if let Some(logo) = compose.signature_images.first() {
-                        let size = logo.size_vec2();
-                        ui.image((logo.id(), vec2(130.0, size.y * 130.0 / size.x)));
-                        ui.add_space(6.0);
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for (n, line) in signature.plain.lines().filter(|l| l.trim() != "--" && !l.contains("http")).take(6).enumerate() {
-                            let text = RichText::new(line).size(if n == 0 { 13.5 } else { 11.5 }).color(if n == 0 { NAVY } else { MUTED });
-                            ui.label(if n == 0 { text.strong() } else { text });
-                        }
-                    });
-                    if let Some(qr) = compose.signature_images.get(1) {
-                        ui.add_space(6.0);
-                        ui.image((qr.id(), vec2(70.0, 70.0)));
-                    }
-                });
-            }
-            if compose.out.quote_html.is_some() {
-                ui.label(RichText::new(self.t("Debajo irá el mensaje original, tal como llegó.")).size(11.5).color(MUTED));
-            }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let label = if compose.sending { self.t("Enviando…") } else { self.t("Enviar") };
-                let button = egui::Button::new(RichText::new(format!("➡ {label}")).color(Color32::WHITE).strong()).fill(ACCENT);
-                if ui.add_enabled(!compose.sending && !self.demo, button).clicked() {
-                    send = true;
-                }
-                if ui.add_enabled(!compose.sending && !self.demo, egui::Button::new(self.t("Guardar borrador"))).clicked() {
-                    save_draft = true;
-                }
-                let receipt = self.t("Pedir confirmación de lectura");
-                ui.checkbox(&mut compose.out.receipt, receipt);
-                let mut signed = !compose.no_signature;
-                let label = self.t("Incluir la firma");
-                if ui.checkbox(&mut signed, label).changed() {
-                    compose.no_signature = !signed;
-                }
+            if compose.rich() {
+                // Con formato: el editor ocupa el resto de la ventana.
+                let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                editor_rect = Some(rect);
+            } else {
+                egui::ScrollArea::vertical().id_salt("compose-body").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut compose.out.body).desired_width(f32::INFINITY).desired_rows(12));
+                });
+            }
             });
-            });
+            warning = compose.edit(ctx, editor_rect, title, english);
         });
+        if let Some(name) = warning {
+            self.error = Some(format!("{}: {name}", self.t("Demasiado grande para adjuntarlo")));
+        }
+        // Con el editor, enviar y guardar esperan un instante a que entregue lo último escrito.
+        if (send || save_draft) && compose.rich() && compose.due.is_none() {
+            compose.due = Some((std::time::Instant::now() + std::time::Duration::from_millis(350), save_draft));
+            compose.sending = send;
+            (send, save_draft) = (false, false);
+            ctx.request_repaint_after(std::time::Duration::from_millis(360));
+        } else if let Some((when, draft)) = compose.due {
+            if std::time::Instant::now() >= when {
+                compose.due = None;
+                (send, save_draft) = (!draft, draft);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
         if save_draft {
             self.error = None;
             self.send(compose.from, Cmd::SaveDraft(Box::new(compose.out.clone())));

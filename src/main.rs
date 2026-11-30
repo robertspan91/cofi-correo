@@ -38,6 +38,7 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Borrar la búsqueda" => "Clear the search",
         "Cargo" => "Job title",
         "Firma de COFI" => "COFI signature",
         "Texto" => "Text",
@@ -245,6 +246,8 @@ struct App {
     /// Desde dónde se extiende la selección con Mayús.
     anchor: Option<(String, u32)>,
     only_unread: bool,
+    /// Se pulsó la × del buscador en este fotograma.
+    clear_requested: bool,
     /// El nombre que se está escribiendo para una carpeta nueva.
     new_folder: Option<String>,
     /// Al llegar el cuerpo del mensaje abierto, pasarlo a la ventana de redactar.
@@ -319,6 +322,7 @@ impl App {
             marked: Vec::new(),
             anchor: None,
             only_unread: false,
+            clear_requested: false,
             new_folder: None,
             draft_wanted: false,
             #[cfg(windows)]
@@ -853,6 +857,11 @@ impl App {
                 ui.add_space(24.0);
                 let hint = self.t("Buscar en esta carpeta");
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(hint).desired_width(360.0));
+                // La × borra lo escrito y, si había resultados del servidor, vuelve a la carpeta.
+                if !self.filter.is_empty() && ui.add(egui::Button::new(RichText::new("×").color(Color32::WHITE).size(18.0)).frame(false)).on_hover_text(self.t("Borrar la búsqueda")).clicked() {
+                    self.filter.clear();
+                    self.clear_requested = true;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(mailbox) = self.current.as_ref().and_then(|(account, _)| self.boxes.get(*account)) {
                         ui.label(RichText::new(&mailbox.account.email).color(Color32::from_rgb(0xC9, 0xD9, 0xE2)).size(12.5));
@@ -1857,6 +1866,14 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(20));
         self.title_bar(ctx);
+        if std::mem::take(&mut self.clear_requested) {
+            if self.search.is_some() {
+                actions.push(Action::CancelSearch);
+            }
+            if self.search_results {
+                actions.push(Action::CloseSearch);
+            }
+        }
         self.ribbon(ctx, &mut actions);
         self.status_bar(ctx);
         self.folders_panel(ctx, &mut actions);

@@ -14,6 +14,14 @@ const ACCENT_SOFT: Color32 = Color32::from_rgb(0xDD, 0xEE, 0xF6);
 const MUTED: Color32 = Color32::from_rgb(0x66, 0x6E, 0x74);
 const INK: Color32 = Color32::from_rgb(0x1E, 0x26, 0x2C);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Las cinco etiquetas: nombre y color. En el servidor son `$label1`…`$label5`, como en otros programas de correo.
+const LABELS: [(&str, Color32); 5] = [
+    ("Importante", Color32::from_rgb(0xD6, 0x3B, 0x2F)),
+    ("Trabajo", Color32::from_rgb(0xE0, 0x8A, 0x00)),
+    ("Personal", Color32::from_rgb(0x2E, 0x9E, 0x5B)),
+    ("Pendiente", Color32::from_rgb(0x2B, 0x6C, 0xD4)),
+    ("Más tarde", Color32::from_rgb(0x8E, 0x4E, 0xC6)),
+];
 const PANEL: Color32 = Color32::from_rgb(0xF6, 0xF6, 0xF6);
 
 /// Textos de la interfaz: el español es la clave; aquí va su versión en inglés.
@@ -27,6 +35,17 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Etiqueta" => "Label",
+        "Importante" => "Important",
+        "Trabajo" => "Work",
+        "Pendiente" => "To do",
+        "Más tarde" => "Later",
+        "Nueva carpeta…" => "New folder…",
+        "Nueva carpeta" => "New folder",
+        "Crear" => "Create",
+        "Guardar borrador" => "Save draft",
+        "Editar borrador" => "Edit draft",
+        "Pedir confirmación de lectura" => "Request a read receipt",
         "Solo no leídos" => "Unread only",
         "seleccionados" => "selected",
         "Marcar\nleído" => "Mark\nread",
@@ -119,6 +138,8 @@ struct Compose {
     sending: bool,
     /// El último campo de direcciones con el cursor: 0 Para, 1 CC, 2 CCO.
     field: u8,
+    /// El borrador del servidor del que sale este mensaje; se borra al enviarlo.
+    draft: Option<(String, u32)>,
 }
 
 /// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
@@ -161,6 +182,9 @@ enum Action {
     SetSeen(String, u32, bool),
     /// Marca como leídos o no leídos los mensajes seleccionados.
     BulkSeen(bool),
+    Label(String, u32, u8, bool),
+    EditDraft(String, u32),
+    NewFolder,
     ToggleMarked(String, u32),
     SetMarked(Vec<(String, u32)>),
     Move(String, u32, String),
@@ -202,6 +226,10 @@ struct App {
     /// Desde dónde se extiende la selección con Mayús.
     anchor: Option<(String, u32)>,
     only_unread: bool,
+    /// El nombre que se está escribiendo para una carpeta nueva.
+    new_folder: Option<String>,
+    /// Al llegar el cuerpo del mensaje abierto, pasarlo a la ventana de redactar.
+    draft_wanted: bool,
     /// Cuándo se preguntó por última vez al servidor si hay correo nuevo (segundos de la interfaz).
     last_check: f64,
     notice: Option<&'static str>,
@@ -252,6 +280,8 @@ impl App {
             marked: Vec::new(),
             anchor: None,
             only_unread: false,
+            new_folder: None,
+            draft_wanted: false,
             last_check: 0.0,
             notice: None,
             error: None,
@@ -294,7 +324,8 @@ impl App {
     fn send(&mut self, account: usize, cmd: Cmd) {
         if let Some(mailbox) = self.boxes.get_mut(account) {
             // Marcar leído no contesta; el resto sí, y mientras tanto se muestra actividad.
-            if !matches!(cmd, Cmd::SetSeen(..) | Cmd::SeenMany(..) | Cmd::Unseen) {
+            // Solo cuentan las órdenes cuya respuesta cierra la espera.
+            if !matches!(cmd, Cmd::SetSeen(..) | Cmd::SeenMany(..) | Cmd::Unseen | Cmd::SetLabel(..) | Cmd::CreateFolder(_) | Cmd::SaveDraft(_)) {
                 mailbox.pending += 1;
             }
             let _ = mailbox.tx.send(cmd);
@@ -332,6 +363,18 @@ impl App {
         if added && !self.demo {
             save_contacts(&self.contacts);
         }
+    }
+
+    /// Pasa el borrador abierto a la ventana de redactar.
+    fn compose_from_draft(&mut self) {
+        let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
+        let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
+        let out = Outgoing { to: b.to.clone(), cc: b.cc.clone(), subject: h.subject.clone(), body: b.text.clone(), ..Outgoing::default() };
+        self.compose = Some(Compose { from, out, draft: Some((h.folder.clone(), h.uid)), ..Compose::default() });
+    }
+
+    fn is_drafts(&self, folder: &str) -> bool {
+        self.current.as_ref().and_then(|(account, _)| self.boxes.get(*account)).is_some_and(|b| b.folders.iter().any(|f| f.raw == folder && f.kind == FolderKind::Drafts))
     }
 
     fn is_selected(&self, h: &Header) -> bool {
@@ -485,6 +528,9 @@ impl App {
                         }
                         self.body = Some(*body);
                         self.images_ready = false;
+                        if std::mem::take(&mut self.draft_wanted) {
+                            self.compose_from_draft();
+                        }
                     }
                 }
                 Event::Deleted(folder, uid) => {
@@ -497,7 +543,10 @@ impl App {
                     }
                 }
                 Event::Sent => {
-                    self.compose = None;
+                    // El borrador del que salía el mensaje ya no hace falta.
+                    if let Some((folder, uid)) = self.compose.take().and_then(|c| c.draft) {
+                        self.send(i, Cmd::Delete(folder, uid));
+                    }
                     self.notice = Some("Enviado.");
                 }
                 Event::Error(e) => {
@@ -540,15 +589,15 @@ impl App {
                     String::new()
                 };
                 let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-                let out = Outgoing { to, cc, subject, bcc: String::new(), body: format!("{}{}", self.signature(from), self.quote(&h, &b)), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
-                self.compose = Some(Compose { from, out, sending: false, field: 0 });
+                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, body: format!("{}{}", self.signature(from), self.quote(&h, &b)), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+                self.compose = Some(Compose { from, out, sending: false, field: 0, draft: None });
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
                 let out = Outgoing { subject: format!("Fwd: {}", h.subject), body: intro, attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
-                self.compose = Some(Compose { from, out, sending: false, field: 0 });
+                self.compose = Some(Compose { from, out, sending: false, field: 0, draft: None });
             }
             Action::Delete if self.marked.len() > 1 || (self.selected.is_none() && !self.marked.is_empty()) => {
                 for (folder, uid) in self.marked.clone() {
@@ -580,6 +629,27 @@ impl App {
                     }
                 }
             }
+            Action::Label(folder, uid, label, on) => {
+                let Some(account) = self.current.as_ref().map(|(a, _)| *a) else { return };
+                if let Some(h) = self.messages.iter_mut().find(|h| h.uid == uid && h.folder == folder) {
+                    h.labels.retain(|l| *l != label);
+                    if on {
+                        h.labels.push(label);
+                    }
+                }
+                if !self.demo {
+                    self.send(account, Cmd::SetLabel(folder, uid, label, on));
+                }
+            }
+            Action::EditDraft(folder, uid) => {
+                if self.selected == Some(uid) && self.selected_folder == folder && self.body.is_some() {
+                    self.compose_from_draft();
+                } else {
+                    self.apply(Action::OpenMessage(folder, uid), ctx);
+                    self.draft_wanted = !self.demo;
+                }
+            }
+            Action::NewFolder => self.new_folder = Some(String::new()),
             Action::ToggleMarked(folder, uid) => {
                 let key = (folder, uid);
                 match self.marked.iter().position(|k| k == &key) {
@@ -756,6 +826,10 @@ impl App {
                     }
                     if !self.boxes.is_empty() {
                         ui.separator();
+                    }
+                    if ui.add_enabled(!self.demo && self.current.is_some(), egui::Button::new(self.t("Nueva carpeta…"))).clicked() {
+                        actions.push(Action::NewFolder);
+                        ui.close_menu();
                     }
                     if ui.add_enabled(!self.demo, egui::Button::new(self.t("Añadir cuenta…"))).clicked() {
                         actions.push(Action::Account(None));
@@ -1030,6 +1104,11 @@ impl App {
                     // En resultados del servidor, la tercera línea dice además en qué carpeta está.
                     let third = if self.search_results { format!("{} · {}", mail::decode_mutf7(&h.folder), h.from_addr) } else { h.from_addr.clone() };
                     wide.text(egui::pos2(x, rect.top() + 45.0), Align2::LEFT_TOP, third, FontId::proportional(11.0), MUTED);
+                    for (k, label) in h.labels.iter().enumerate() {
+                        if let Some((_, color)) = LABELS.get(usize::from(*label).wrapping_sub(1)) {
+                            painter.circle_filled(egui::pos2(rect.right() - 16.0 - 13.0 * k as f32, rect.bottom() - 14.0), 5.0, *color);
+                        }
+                    }
                     if strip_response.clicked() {
                         actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
                     } else if response.clicked() {
@@ -1072,6 +1151,21 @@ impl App {
                             actions.push(Action::SetSeen(h.folder.clone(), h.uid, !h.seen));
                             ui.close_menu();
                         }
+                        if self.is_drafts(&h.folder) && ui.button(self.t("Editar borrador")).clicked() {
+                            actions.push(Action::EditDraft(h.folder.clone(), h.uid));
+                            ui.close_menu();
+                        }
+                        ui.menu_button(self.t("Etiqueta"), |ui| {
+                            for (n, (name, color)) in LABELS.iter().enumerate() {
+                                let label = n as u8 + 1;
+                                let on = h.labels.contains(&label);
+                                let text = RichText::new(format!("{} {}", if on { "✔" } else { "    " }, self.t(name))).color(*color);
+                                if ui.button(text).clicked() {
+                                    actions.push(Action::Label(h.folder.clone(), h.uid, label, !on));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         let folders = self.current.as_ref().and_then(|(account, _)| self.boxes.get(*account)).map(|b| b.folders.as_slice()).unwrap_or(&[]);
                         ui.menu_button(self.t("Mover a"), |ui| {
                             for folder in folders.iter().filter(|f| f.raw != h.folder) {
@@ -1208,6 +1302,7 @@ impl App {
         let Some(mut compose) = self.compose.take() else { return };
         let mut open = true;
         let mut send = false;
+        let mut save_draft = false;
         egui::Window::new(self.t("Mensaje nuevo")).open(&mut open).default_size([680.0, 520.0]).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("compose-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 if self.boxes.len() > 1 {
@@ -1307,8 +1402,17 @@ impl App {
                 if ui.add_enabled(!compose.sending && !self.demo, button).clicked() {
                     send = true;
                 }
+                if ui.add_enabled(!compose.sending && !self.demo, egui::Button::new(self.t("Guardar borrador"))).clicked() {
+                    save_draft = true;
+                }
+                let receipt = self.t("Pedir confirmación de lectura");
+                ui.checkbox(&mut compose.out.receipt, receipt);
             });
         });
+        if save_draft {
+            self.error = None;
+            self.send(compose.from, Cmd::SaveDraft(Box::new(compose.out.clone())));
+        }
         // Archivos soltados sobre la ventana mientras se redacta: se adjuntan.
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
             let Some(path) = file.path else { continue };
@@ -1446,6 +1550,35 @@ impl App {
         }
     }
 
+    fn folder_window(&mut self, ctx: &egui::Context) {
+        let Some(mut name) = self.new_folder.take() else { return };
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        egui::Window::new(self.t("Nueva carpeta")).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(280.0));
+            field.request_focus();
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let button = egui::Button::new(RichText::new(self.t("Crear")).color(Color32::WHITE).strong()).fill(ACCENT);
+                if ui.add_enabled(!name.trim().is_empty(), button).clicked() || (enter && !name.trim().is_empty()) {
+                    create = true;
+                }
+                if ui.button(self.t("Cancelar")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if create {
+            if let Some(account) = self.current.as_ref().map(|(a, _)| *a) {
+                self.error = None;
+                self.send(account, Cmd::CreateFolder(name));
+            }
+        } else if open && !cancel {
+            self.new_folder = Some(name);
+        }
+    }
+
     fn load_demo(&mut self) {
         let f = |raw: &str, kind| Folder { raw: raw.into(), display: raw.into(), kind };
         let ctx = self.ctx.clone();
@@ -1466,7 +1599,7 @@ impl App {
     fn demo_messages(&mut self, account: usize, folder: &str) {
         let now = chrono::Local::now().timestamp();
         let own = self.boxes.get(account).map(|b| b.account.email.clone()).unwrap_or_default();
-        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, folder: folder.to_string(), from_name: name.into(), from_addr: addr.into(), to: own.clone(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false };
+        let m = |uid: u32, name: &str, addr: &str, subject: &str, ago_hours: i64, seen: bool| Header { uid, folder: folder.to_string(), from_name: name.into(), from_addr: addr.into(), to: own.clone(), subject: subject.into(), timestamp: now - ago_hours * 3600, seen, flagged: false, labels: if uid == 7 { vec![1, 4] } else if uid == 5 { vec![2] } else { Vec::new() } };
         self.messages = if folder != "INBOX" {
             Vec::new()
         } else if account == 0 {
@@ -1526,7 +1659,7 @@ impl eframe::App for App {
         self.poll();
         let mut actions = Vec::new();
         // Supr elimina el mensaje seleccionado, salvo que se esté escribiendo en algún campo.
-        if self.compose.is_none() && self.account_dialog.is_none() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if self.compose.is_none() && self.account_dialog.is_none() && self.new_folder.is_none() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             actions.push(Action::Delete);
         }
         // Cada tres minutos: cuántos sin leer hay en cada cuenta y, si no se está buscando, la carpeta abierta.
@@ -1553,6 +1686,7 @@ impl eframe::App for App {
         self.reader(ctx);
         self.compose_window(ctx);
         self.account_window(ctx);
+        self.folder_window(ctx);
         for action in actions {
             self.apply(action, ctx);
         }

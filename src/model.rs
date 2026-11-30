@@ -181,6 +181,8 @@ pub struct Header {
     pub timestamp: i64,
     pub seen: bool,
     pub flagged: bool,
+    /// Etiquetas puestas (1 a 5); en el servidor son las palabras clave `$label1`…`$label5`.
+    pub labels: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -208,6 +210,8 @@ pub struct Outgoing {
     pub to: String,
     pub cc: String,
     pub bcc: String,
+    /// Pide al destinatario una confirmación de lectura.
+    pub receipt: bool,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,
@@ -228,6 +232,11 @@ pub enum Cmd {
     Search(String, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Pregunta cuántos mensajes sin leer hay en la bandeja de entrada.
     Unseen,
+    CreateFolder(String),
+    /// Guarda el mensaje en Borradores, sin enviarlo.
+    SaveDraft(Box<Outgoing>),
+    /// Pone o quita la etiqueta (1 a 5) de un mensaje.
+    SetLabel(String, u32, u8, bool),
     /// Mueve el mensaje de una carpeta a otra.
     Move(String, u32, String),
     Send(Box<Outgoing>),

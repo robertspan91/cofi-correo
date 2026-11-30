@@ -76,6 +76,7 @@ struct Conn<T: Read + Write> {
     selected: Option<String>,
     trash: Option<String>,
     sent: Option<String>,
+    drafts: Option<String>,
     all: Vec<String>,
 }
 
@@ -111,6 +112,7 @@ impl<T: Read + Write> Conn<T> {
         self.trash = out.iter().find(|f| f.kind == FolderKind::Trash).map(|f| f.raw.clone());
         self.sent = out.iter().find(|f| f.kind == FolderKind::Sent).map(|f| f.raw.clone());
         self.all = out.iter().map(|f| f.raw.clone()).collect();
+        self.drafts = out.iter().find(|f| f.kind == FolderKind::Drafts).map(|f| f.raw.clone());
         Ok(out)
     }
 
@@ -213,6 +215,19 @@ impl<T: Read + Write> Conn<T> {
         Ok(())
     }
 
+    fn set_label(&mut self, folder: &str, uid: u32, label: u8, on: bool) -> Result<(), String> {
+        self.ensure(folder)?;
+        let op = format!("{}FLAGS ($label{})", if on { '+' } else { '-' }, label.clamp(1, 5));
+        self.session.uid_store(uid.to_string(), op).map_err(err)?;
+        Ok(())
+    }
+
+    fn save_draft(&mut self, account: &Account, out: &Outgoing) -> Result<(), String> {
+        let drafts = self.drafts.clone().ok_or("Esta cuenta no tiene carpeta de borradores.")?;
+        self.session.append_with_flags(&drafts, draft_text(account, out), &[imap::types::Flag::Draft, imap::types::Flag::Seen]).map_err(err)?;
+        Ok(())
+    }
+
     fn set_seen_many(&mut self, folder: &str, uids: &[u32], seen: bool) -> Result<(), String> {
         self.ensure(folder)?;
         let op = if seen { "+FLAGS (\\Seen)" } else { "-FLAGS (\\Seen)" };
@@ -241,7 +256,7 @@ impl<T: Read + Write> Conn<T> {
 }
 
 fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password: &str, rx: &Receiver<Cmd>, send: &dyn Fn(Event)) -> Result<Option<Cmd>, String> {
-    let mut conn = Conn { session, selected: None, trash: None, sent: None, all: Vec::new() };
+    let mut conn = Conn { session, selected: None, trash: None, sent: None, drafts: None, all: Vec::new() };
     send(Event::Connected(conn.folders()?));
     loop {
         let cmd = match rx.recv_timeout(Duration::from_secs(120)) {
@@ -267,6 +282,12 @@ fn serve<T: Read + Write>(session: imap::Session<T>, account: &Account, password
                 Ok(()) => continue,
                 Err(e) => Err(e),
             },
+            Cmd::SetLabel(folder, uid, label, on) => match conn.set_label(&folder, uid, label, on) {
+                Ok(()) => continue,
+                Err(e) => Err(e),
+            },
+            Cmd::CreateFolder(name) => conn.session.create(encode_mutf7(name.trim())).map_err(err).and_then(|()| conn.folders()).map(Event::Connected),
+            Cmd::SaveDraft(out) => conn.save_draft(account, &out).map(|()| Event::Notice("Borrador guardado.".into())),
             Cmd::SeenMany(folder, uids, seen) => match conn.set_seen_many(&folder, &uids, seen) {
                 Ok(()) => continue,
                 Err(e) => Err(e),
@@ -300,6 +321,13 @@ fn to_header(f: &imap::types::Fetch, folder: &str) -> Option<Header> {
     h.folder = folder.to_string();
     h.seen = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Seen));
     h.flagged = f.flags().iter().any(|x| matches!(x, imap::types::Flag::Flagged));
+    for flag in f.flags() {
+        if let imap::types::Flag::Custom(word) = flag {
+            if let Some(n) = word.to_lowercase().strip_prefix("$label").and_then(|d| d.parse::<u8>().ok()).filter(|n| (1..=5).contains(n)) {
+                h.labels.push(n);
+            }
+        }
+    }
     Some(h)
 }
 
@@ -362,6 +390,69 @@ pub fn folder_kind(raw: &str, display: &str, attrs: &[String]) -> FolderKind {
         "junk" | "spam" | "correo no deseado" => FolderKind::Junk,
         "archive" | "archivo" | "archivados" => FolderKind::Archive,
         _ => FolderKind::Other,
+    }
+}
+
+/// El inverso de [`decode_mutf7`]: un nombre legible pasa a como lo espera el servidor.
+pub fn encode_mutf7(input: &str) -> String {
+    let mut out = String::new();
+    let mut run: Vec<u16> = Vec::new();
+    let flush = |run: &mut Vec<u16>, out: &mut String| {
+        if !run.is_empty() {
+            let bytes: Vec<u8> = run.iter().flat_map(|u| u.to_be_bytes()).collect();
+            out.push('&');
+            out.push_str(&base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+            out.push('-');
+            run.clear();
+        }
+    };
+    for c in input.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut run, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut units = [0u16; 2];
+            run.extend_from_slice(c.encode_utf16(&mut units));
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// El texto de un borrador tal como se guarda en la carpeta de borradores: cabeceras y texto, sin adjuntos.
+pub fn draft_text(account: &Account, out: &Outgoing) -> Vec<u8> {
+    let word = |s: &str| if s.is_ascii() { s.to_string() } else { format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(s)) };
+    let mut text = format!("From: {}\r\n", account.email.trim());
+    for (name, value) in [("To", &out.to), ("Cc", &out.cc), ("Bcc", &out.bcc)] {
+        if !value.trim().is_empty() {
+            text.push_str(&format!("{name}: {}\r\n", value.trim().trim_end_matches(',')));
+        }
+    }
+    text.push_str(&format!("Subject: {}\r\nDate: {}\r\n", word(out.subject.trim()), chrono::Local::now().to_rfc2822()));
+    text.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n");
+    text.push_str(&out.body.replace("\r\n", "\n").replace('\n', "\r\n"));
+    text.into_bytes()
+}
+
+/// Cabecera con la que se pide la confirmación de lectura.
+#[derive(Clone)]
+struct DispositionNotificationTo(String);
+
+impl lettre::message::header::Header for DispositionNotificationTo {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Disposition-Notification-To")
+    }
+
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.to_string()))
+    }
+
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
     }
 }
 
@@ -432,6 +523,7 @@ pub fn parse_header(raw: &[u8]) -> Header {
         timestamp: mailparse::dateparse(&get("Date")).unwrap_or(0),
         seen: false,
         flagged: false,
+        labels: Vec::new(),
     }
 }
 
@@ -507,6 +599,9 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
     for m in mailboxes(&out.bcc)? {
         builder = builder.bcc(m);
     }
+    if out.receipt {
+        builder = builder.header(DispositionNotificationTo(format!("<{}>", account.email.trim())));
+    }
     if !out.in_reply_to.is_empty() {
         builder = builder.in_reply_to(out.in_reply_to.clone());
         let refs = if out.references.is_empty() { out.in_reply_to.clone() } else { format!("{} {}", out.references, out.in_reply_to) };
@@ -541,6 +636,39 @@ pub fn send_mail(account: &Account, password: &str, out: &Outgoing) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_names_encode_to_modified_utf7_and_back() {
+        for name in ["Clientes", "Facturación", "Compras & Ventas", "Año 2026/Señales", "日本語"] {
+            let encoded = encode_mutf7(name);
+            assert!(encoded.is_ascii(), "{encoded}");
+            assert_eq!(decode_mutf7(&encoded), name);
+        }
+        assert_eq!(encode_mutf7("Facturación"), "Facturaci&APM-n");
+    }
+
+    #[test]
+    fn a_draft_reads_back_with_its_recipients_subject_and_text() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        let out = Outgoing { to: "cliente@example.com".into(), subject: "Presupuesto de fibra óptica".into(), body: "Hola,\nseguimos mañana.".into(), ..Outgoing::default() };
+        let raw = draft_text(&account, &out);
+        let header = parse_header(&raw);
+        assert_eq!(header.subject, "Presupuesto de fibra óptica");
+        assert_eq!(header.to, "cliente@example.com");
+        assert!(parse_body(&raw).expect("parses").text.contains("seguimos mañana"));
+        // Un borrador sin destinatario también se puede guardar.
+        assert!(!draft_text(&account, &Outgoing::default()).is_empty());
+    }
+
+    #[test]
+    fn a_read_receipt_is_requested_only_when_asked() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        let plain = Outgoing { to: "a@example.com".into(), body: "hola".into(), ..Outgoing::default() };
+        let asked = Outgoing { receipt: true, ..plain.clone() };
+        let header = "Disposition-Notification-To: <oficina@example.com>";
+        assert!(String::from_utf8_lossy(&build_message(&account, &asked).expect("builds").formatted()).contains(header));
+        assert!(!String::from_utf8_lossy(&build_message(&account, &plain).expect("builds").formatted()).contains("Disposition-Notification-To"));
+    }
 
     #[test]
     fn folder_names_decode_from_modified_utf7() {

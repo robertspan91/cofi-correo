@@ -13,7 +13,8 @@ const PAGE: u32 = 1000;
 /// Cuántos resultados de una búsqueda en el servidor se traen por carpeta.
 const SEARCH_PER_FOLDER: usize = 50;
 
-pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + 'static) {
+pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + Sync + 'static) {
+    let wake: Wake = std::sync::Arc::new(wake);
     std::thread::spawn(move || {
         let send = |e: Event| {
             let _ = tx.send(e);
@@ -33,12 +34,66 @@ pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + 'sta
                 continue;
             };
             send(Event::Connecting);
-            match connect_and_serve(&account, &password, &rx, &send) {
+            // Una segunda conexión se queda escuchando la bandeja de entrada mientras dure esta.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            spawn_listener(account.clone(), password.clone(), tx.clone(), wake.clone(), stop.clone());
+            let result = connect_and_serve(&account, &password, &rx, &send);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            match result {
                 Ok(next) => pending = next,
                 Err(e) => send(Event::Error(e)),
             }
         }
     });
+}
+
+type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// La escucha (IMAP IDLE): el servidor avisa en el momento en que cambia la bandeja de entrada. Si el
+/// servidor no la admite o la conexión cae, el hilo termina y queda la comprobación periódica.
+fn spawn_listener(account: Account, password: String, tx: Sender<Event>, wake: Wake, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        let notify = || {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            let delivered = tx.send(Event::Push).is_ok();
+            wake();
+            delivered
+        };
+        let host = account.imap_host.trim().to_string();
+        let addr = (host.as_str(), account.imap_port);
+        let user = account.user.trim();
+        let _: Result<(), String> = (|| match account.imap_security {
+            Security::Tls => {
+                let tls = native_tls::TlsConnector::new().map_err(err)?;
+                let session = imap::connect(addr, &host, &tls).map_err(err)?.login(user, &password).map_err(|e| err(e.0))?;
+                listen(session, &notify)
+            }
+            Security::StartTls => {
+                let tls = native_tls::TlsConnector::new().map_err(err)?;
+                let session = imap::connect_starttls(addr, &host, &tls).map_err(err)?.login(user, &password).map_err(|e| err(e.0))?;
+                listen(session, &notify)
+            }
+            Security::None => {
+                let mut client = imap::Client::new(TcpStream::connect(addr).map_err(err)?);
+                client.read_greeting().map_err(err)?;
+                let session = client.login(user, &password).map_err(|e| err(e.0))?;
+                listen(session, &notify)
+            }
+        })();
+    });
+}
+
+fn listen<T: Read + Write + imap::extensions::idle::SetReadTimeout>(mut session: imap::Session<T>, notify: &dyn Fn() -> bool) -> Result<(), String> {
+    session.select("INBOX").map_err(err)?;
+    loop {
+        session.idle().map_err(err)?.wait_keepalive().map_err(err)?;
+        if !notify() {
+            let _ = session.logout();
+            return Ok(());
+        }
+    }
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -648,8 +703,10 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
     }
     let plain = plain_text(out);
     let octet = ContentType::parse("application/octet-stream").map_err(err)?;
-    let Some(signature) = &out.signature else {
-        // Sin firma: solo texto.
+    let no_signature = Signature::default();
+    let signature = out.signature.as_ref().or(out.quote_html.as_ref().map(|_| &no_signature));
+    let Some(signature) = signature else {
+        // Sin firma ni original con formato: solo texto.
         if out.attachments.is_empty() {
             return builder.header(ContentType::TEXT_PLAIN).body(plain).map_err(err);
         }
@@ -661,11 +718,12 @@ pub fn build_message(account: &Account, out: &Outgoing) -> Result<lettre::Messag
     };
     // Con firma: texto y HTML como alternativas, las imágenes de la firma incrustadas y, fuera, los adjuntos.
     let alternative = MultiPart::alternative().singlepart(SinglePart::plain(plain)).singlepart(SinglePart::html(html_text(out, signature)));
-    let mut content = if signature.inline.is_empty() {
+    let images: Vec<&Inline> = signature.inline.iter().chain(out.quote_inline.iter()).collect();
+    let mut content = if images.is_empty() {
         alternative
     } else {
         let mut related = MultiPart::related().multipart(alternative);
-        for image in &signature.inline {
+        for image in images {
             related = related.singlepart(Part::new_inline(image.cid.clone()).body(image.data.clone(), ContentType::parse(&image.mime).map_err(err)?));
         }
         related
@@ -702,7 +760,10 @@ pub fn plain_text(out: &Outgoing) -> String {
 pub fn html_text(out: &Outgoing, signature: &Signature) -> String {
     let lines = |text: &str| text.trim_end().lines().map(crate::signature::escape).collect::<Vec<_>>().join("<br>");
     let mut html = format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#1e262c\">{}</div>{}", lines(&out.body), signature.html);
-    if !out.quote.trim().is_empty() {
+    if let Some(original) = &out.quote_html {
+        // El mensaje original, tal como llegó, debajo de lo escrito y de la firma.
+        html.push_str(&format!("<div style=\"border-top:1px solid #c5ced3;margin-top:16px;padding-top:10px\">{original}</div>"));
+    } else if !out.quote.trim().is_empty() {
         let quoted: String = out.quote.trim().lines().map(|l| l.strip_prefix("> ").or_else(|| l.strip_prefix('>')).unwrap_or(l)).collect::<Vec<_>>().join("\n");
         html.push_str(&format!("<blockquote style=\"margin:14px 0 0;padding-left:10px;border-left:2px solid #c5ced3;color:#555;font-family:'Segoe UI',Arial,sans-serif;font-size:13px\">{}</blockquote>", lines(&quoted)));
     }
@@ -767,6 +828,18 @@ mod tests {
         let cids: Vec<&str> = body.attachments.iter().filter_map(|a| a.cid.as_deref()).collect();
         assert!(cids.contains(&"cofi-logo") && cids.contains(&"cofi-qr"), "{cids:?}");
         assert!(body.attachments.iter().any(|a| a.name == "nota.txt" && a.cid.is_none()));
+    }
+
+    #[test]
+    fn a_reply_carries_the_original_message_as_it_arrived_with_its_images() {
+        let account = Account { email: "oficina@example.com".into(), ..Account::default() };
+        let original = "<p>Hola <b>Robert</b> <img src=\"cid:foto@x\"></p>";
+        let out = Outgoing { to: "a@example.com".into(), body: "Gracias.".into(), quote: "> Hola Robert".into(), quote_html: Some(original.into()), quote_inline: vec![Inline { cid: "foto@x".into(), name: "foto.png".into(), mime: "image/png".into(), data: b"\x89PNG".to_vec() }], ..Outgoing::default() };
+        let body = parse_body(&build_message(&account, &out).expect("builds").formatted()).expect("parses");
+        let html = body.html.expect("has html even without a signature");
+        assert!(html.find("Gracias.").expect("reply") < html.find("<b>Robert</b>").expect("original"), "the reply goes above the original");
+        assert!(body.attachments.iter().any(|a| a.cid.as_deref() == Some("foto@x")));
+        assert!(body.text.contains("Gracias.") && body.text.contains("> Hola Robert"));
     }
 
     #[test]

@@ -38,6 +38,9 @@ fn english(es: &'static str) -> &'static str {
         "Quitar cuenta" => "Remove account",
         "Desde" => "From",
         "Mover a" => "Move to",
+        "Firma que se añadirá:" => "Signature that will be added:",
+        "Debajo irá el mensaje original, tal como llegó." => "The original message will go below, as it arrived.",
+        "Enviado" => "Sent",
         "Borrar la búsqueda" => "Clear the search",
         "Cargo" => "Job title",
         "Firma de COFI" => "COFI signature",
@@ -160,6 +163,8 @@ struct Compose {
     no_signature: bool,
     /// La cuenta para la que se preparó la firma puesta; al cambiar de cuenta se rehace.
     signed_for: Option<usize>,
+    /// Las imágenes de la firma, para enseñarla en la ventana.
+    signature_images: Vec<egui::TextureHandle>,
 }
 
 /// Una cuenta abierta: su configuración, su hilo de correo y sus carpetas.
@@ -417,6 +422,24 @@ impl App {
         }
     }
 
+    /// El mensaje original en HTML con su cabecera (De, Enviado, Para, Asunto), para citarlo como Outlook.
+    fn quote_html(&self, h: &Header, b: &Body) -> Option<String> {
+        let html = b.html.as_ref()?;
+        let esc = signature::escape;
+        Some(format!(
+            "<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:13px;color:#333\"><b>{}:</b> {} &lt;{}&gt;<br><b>{}:</b> {}<br><b>{}:</b> {}<br><b>{}:</b> {}</div><br>{html}",
+            self.t("De"),
+            esc(&h.from_name),
+            esc(&h.from_addr),
+            self.t("Enviado"),
+            format_date(h.timestamp, true),
+            self.t("Para"),
+            esc(&b.to),
+            self.t("Asunto"),
+            esc(&h.subject)
+        ))
+    }
+
     /// Pasa el borrador abierto a la ventana de redactar.
     fn compose_from_draft(&mut self) {
         let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
@@ -493,7 +516,7 @@ impl App {
         }
         for (i, event) in events {
             let here = self.current.as_ref().is_some_and(|(account, _)| *account == i);
-            if !matches!(event, Event::Connecting | Event::Connected(_) | Event::SearchProgress(..) | Event::Unseen(_) | Event::Notice(_)) {
+            if !matches!(event, Event::Connecting | Event::Connected(_) | Event::SearchProgress(..) | Event::Unseen(_) | Event::Notice(_) | Event::Push) {
                 self.boxes[i].pending = self.boxes[i].pending.saturating_sub(1);
             }
             match event {
@@ -532,6 +555,14 @@ impl App {
                     }
                 }
                 Event::Notice(text) => self.error = Some(text),
+                Event::Push => {
+                    // Algo cambió en la bandeja de entrada: se actualiza el contador y, si está abierta, la lista.
+                    self.send(i, Cmd::Unseen);
+                    let inbox = self.current.clone().filter(|(account, folder)| *account == i && self.boxes[i].folders.iter().any(|f| &f.raw == folder && f.kind == FolderKind::Inbox));
+                    if let (Some((_, folder)), false, None) = (inbox, self.search_results, self.search) {
+                        self.send(i, Cmd::OpenFolder(folder));
+                    }
+                }
                 Event::Connecting => {
                     self.boxes[i].connecting = true;
                     self.boxes[i].connected = false;
@@ -640,13 +671,13 @@ impl App {
                     String::new()
                 };
                 let subject = if h.subject.to_lowercase().starts_with("re:") { h.subject.clone() } else { format!("Re: {}", h.subject) };
-                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(&h, &b).trim_start().to_string(), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
+                let out = Outgoing { to, cc, subject, bcc: String::new(), receipt: false, signature: None, body: String::new(), quote: self.quote(&h, &b).trim_start().to_string(), quote_html: self.quote_html(&h, &b), quote_inline: quote_inline(&b), in_reply_to: b.message_id.clone(), references: b.references.clone(), attachments: Vec::new() };
                 self.compose = Some(Compose { from, out, ..Compose::default() });
             }
             Action::Forward => {
                 let (Some(h), Some(b)) = (self.selected_header().cloned(), self.body.clone()) else { return };
                 let intro = format!("\n\n-------- {} --------\n{}: {} <{}>\n{}: {}\n\n{}", self.t("Mensaje reenviado"), self.t("De"), h.from_name, h.from_addr, self.t("Asunto"), h.subject, b.text);
-                let out = Outgoing { subject: format!("Fwd: {}", h.subject), quote: intro.trim_start().to_string(), attachments: b.attachments.iter().map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
+                let out = Outgoing { subject: format!("Fwd: {}", h.subject), quote: intro.trim_start().to_string(), quote_html: self.quote_html(&h, &b), quote_inline: quote_inline(&b), attachments: b.attachments.iter().filter(|a| b.html.is_none() || a.cid.is_none()).map(|a| (a.name.clone(), a.data.clone())).collect(), ..Outgoing::default() };
                 let from = self.current.as_ref().map(|(account, _)| *account).unwrap_or(0);
                 self.compose = Some(Compose { from, out, ..Compose::default() });
             }
@@ -1357,7 +1388,7 @@ impl App {
     /// hija que tapa lo que haya debajo, así que se esconde mientras hay un diálogo o un menú abierto.
     #[cfg(windows)]
     fn sync_web(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let covered = self.compose.is_some() || self.account_dialog.is_some() || self.new_folder.is_some() || ctx.memory(|m| m.any_popup_open());
+        let covered = self.account_dialog.is_some() || self.new_folder.is_some() || ctx.memory(|m| m.any_popup_open());
         let (Some(rect), Some(body), false) = (self.web_rect, self.body.as_ref(), covered) else {
             if let Some(web) = &mut self.web {
                 web.hide();
@@ -1438,14 +1469,29 @@ impl App {
         if compose.no_signature {
             compose.out.signature = None;
             compose.signed_for = None;
+            compose.signature_images.clear();
         } else if compose.signed_for != Some(compose.from) {
             compose.out.signature = self.signature(compose.from);
             compose.signed_for = Some(compose.from);
+            compose.signature_images = compose.out.signature.iter().flat_map(|s| s.inline.iter()).filter_map(|image| {
+                let rgba = image::load_from_memory(&image.data).ok()?.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                Some(ctx.load_texture(format!("firma-{}", image.cid), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR))
+            }).collect();
         }
         let mut open = true;
         let mut send = false;
         let mut save_draft = false;
-        egui::Window::new(self.t("Mensaje nuevo")).open(&mut open).default_size([680.0, 520.0]).collapsible(false).show(ctx, |ui| {
+        // Redactar va en su propia ventana, que se mueve y se agranda como cualquier otra.
+        let title = self.t("Mensaje nuevo");
+        let mut dropped = Vec::new();
+        let viewport = egui::ViewportBuilder::default().with_title(title).with_inner_size([860.0, 720.0]).with_min_inner_size([560.0, 460.0]);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("redactar"), viewport, |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                open = false;
+            }
+            dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(14, 12))).show(ctx, |ui| {
             egui::Grid::new("compose-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 if self.boxes.len() > 1 {
                     ui.label(self.t("Desde"));
@@ -1554,6 +1600,32 @@ impl App {
                     });
                 });
             }
+            // La firma, tal como irá al final de lo escrito.
+            if let Some(signature) = &compose.out.signature {
+                ui.separator();
+                ui.label(RichText::new(self.t("Firma que se añadirá:")).size(11.5).color(MUTED));
+                ui.horizontal(|ui| {
+                    if let Some(logo) = compose.signature_images.first() {
+                        let size = logo.size_vec2();
+                        ui.image((logo.id(), vec2(130.0, size.y * 130.0 / size.x)));
+                        ui.add_space(6.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (n, line) in signature.plain.lines().filter(|l| l.trim() != "--" && !l.contains("http")).take(6).enumerate() {
+                            let text = RichText::new(line).size(if n == 0 { 13.5 } else { 11.5 }).color(if n == 0 { NAVY } else { MUTED });
+                            ui.label(if n == 0 { text.strong() } else { text });
+                        }
+                    });
+                    if let Some(qr) = compose.signature_images.get(1) {
+                        ui.add_space(6.0);
+                        ui.image((qr.id(), vec2(70.0, 70.0)));
+                    }
+                });
+            }
+            if compose.out.quote_html.is_some() {
+                ui.label(RichText::new(self.t("Debajo irá el mensaje original, tal como llegó.")).size(11.5).color(MUTED));
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let label = if compose.sending { self.t("Enviando…") } else { self.t("Enviar") };
@@ -1572,13 +1644,14 @@ impl App {
                     compose.no_signature = !signed;
                 }
             });
+            });
         });
         if save_draft {
             self.error = None;
             self.send(compose.from, Cmd::SaveDraft(Box::new(compose.out.clone())));
         }
         // Archivos soltados sobre la ventana mientras se redacta: se adjuntan.
-        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+        for file in dropped {
             let Some(path) = file.path else { continue };
             match std::fs::read(&path) {
                 Ok(data) => compose.out.attachments.push((path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "adjunto".into()), data)),
@@ -1818,6 +1891,26 @@ impl App {
     }
 }
 
+/// Las imágenes incrustadas de un mensaje, para llevarlas con él al citarlo.
+fn quote_inline(body: &Body) -> Vec<Inline> {
+    if body.html.is_none() {
+        return Vec::new();
+    }
+    let mime = |name: &str| {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/png"
+        }
+    };
+    body.attachments.iter().filter_map(|a| Some(Inline { cid: a.cid.clone()?, name: a.name.clone(), mime: mime(&a.name).into(), data: a.data.clone() })).collect()
+}
+
 fn format_date(timestamp: i64, long: bool) -> String {
     use chrono::TimeZone as _;
     let Some(when) = chrono::Local.timestamp_opt(timestamp, 0).single().filter(|_| timestamp > 0) else {
@@ -1964,6 +2057,7 @@ fn check(args: &[String]) -> i32 {
                     println!("  {} | uid {} | {}", h.folder, h.uid, h.subject);
                 }
             }
+            Event::Push => println!("el servidor avisa de un cambio en la bandeja de entrada"),
             Event::Unseen(count) => println!("sin leer en la bandeja de entrada: {count}"),
             Event::Notice(text) => println!("aviso: {text}"),
             Event::Sent => {}

@@ -259,6 +259,10 @@ pub struct Outgoing {
     pub quote: String,
     /// La firma; con ella el mensaje sale también en HTML.
     pub signature: Option<Signature>,
+    /// El mensaje original tal como llegó (HTML), para citarlo debajo como hace Outlook.
+    pub quote_html: Option<String>,
+    /// Las imágenes incrustadas del mensaje original.
+    pub quote_inline: Vec<Inline>,
     pub subject: String,
     pub body: String,
     pub in_reply_to: String,
@@ -300,6 +304,8 @@ pub enum Event {
     SearchResults(String, Vec<Header>),
     /// Mensajes sin leer en la bandeja de entrada.
     Unseen(u32),
+    /// El servidor avisa de que algo cambió en la bandeja de entrada (correo nuevo, sobre todo).
+    Push,
     /// Un aviso que no corta nada (por ejemplo, carpetas en las que no se pudo buscar).
     Notice(String),
     Sent,

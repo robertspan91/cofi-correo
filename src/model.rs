@@ -156,6 +156,13 @@ fn contacts_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join(APP_NAME).join("contactos.json"))
 }
 
+/// El nombre del trabajador, tal como lo pidió el instalador de COFI (`COFI/usuario.txt`).
+pub fn worker_name() -> Option<String> {
+    let text = std::fs::read_to_string(dirs::config_dir()?.join("COFI").join("usuario.txt")).ok()?;
+    let name = text.lines().next()?.trim().trim_start_matches('\u{feff}').trim();
+    (!name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)).then(|| name.to_string())
+}
+
 /// Direcciones vistas en los correos, para proponerlas al escribir destinatarios.
 pub fn load_contacts() -> Vec<String> {
     contacts_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()

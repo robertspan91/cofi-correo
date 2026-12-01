@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "cofi-correo"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -672,6 +672,19 @@ dependencies = [
  "ureq",
  "winresource",
  "wry",
+]
+
+[[package]]
+name = "cofi-instalador"
+version = "1.0.0"
+dependencies = [
+ "dirs 5.0.1",
+ "eframe",
+ "egui",
+ "image",
+ "native-tls",
+ "ureq",
+ "winresource",
 ]
 
 [[package]]

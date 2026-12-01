@@ -1,6 +1,6 @@
 [package]
 name = "cofi-correo"
-version = "0.11.2"
+version = "0.11.3"
 edition = "2021"
 description = "COFI Correo: cliente de correo IMAP/SMTP de la suite ofimática de COFI"
 license = "MIT OR Apache-2.0"
@@ -30,6 +30,9 @@ wry = { version = "0.53", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[workspace]
+members = [".", "instalador"]
 
 [profile.release]
 opt-level = 2

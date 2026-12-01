@@ -1,4 +1,5 @@
-# Compila COFI Correo para Windows y genera el instalador MSI (sin firmar) y el .exe suelto.
+# Compila COFI Correo para Windows y genera su instalador MSI (sin firmar), el .exe suelto y el
+# instalador de la suite (COFI-Instalador.exe), que descarga e instala los tres programas.
 name: Instalador de Windows
 
 on:
@@ -25,9 +26,9 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Pruebas
-        run: cargo test --release
+        run: cargo test --release --workspace
       - name: Compilar
-        run: cargo build --release
+        run: cargo build --release --workspace
         env:
           RUSTFLAGS: -C target-feature=+crt-static
       - name: Instalar WiX
@@ -40,6 +41,8 @@ jobs:
           wix build packaging/cofi-correo.wxs -arch x64 -d Version=$version -d Bin=target/release -o "dist/cofi-correo-$version-windows-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
           Copy-Item target/release/cofi-correo.exe "dist/cofi-correo-$version-portable.exe"
+          # El instalador de los tres programas: siempre con el mismo nombre, para que su enlace no cambie.
+          Copy-Item target/release/cofi-instalador.exe "dist/COFI-Instalador.exe"
       - name: Publicar la versión
         if: github.ref == 'refs/heads/main'
         shell: pwsh
@@ -49,11 +52,12 @@ jobs:
           # La versión publicada es la que el programa consulta para actualizarse.
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $msi = (Get-ChildItem dist/*.msi).FullName
+          $suite = (Get-ChildItem dist/COFI-Instalador.exe).FullName
           gh release view "v$version" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "v$version" $msi --clobber
+            gh release upload "v$version" $msi $suite --clobber
           } else {
-            gh release create "v$version" $msi --title "COFI Correo $version" --notes "Instalador de COFI Correo $version para Windows."
+            gh release create "v$version" $msi $suite --title "COFI Correo $version" --notes "Instalador de COFI Correo $version para Windows."
           }
           if ($LASTEXITCODE -ne 0) { throw 'no se pudo publicar la versión' }
       - uses: actions/upload-artifact@v4

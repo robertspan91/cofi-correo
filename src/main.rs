@@ -558,7 +558,7 @@ impl App {
                 app.boxes.push(mailbox);
             }
             if app.boxes.is_empty() {
-                app.account_dialog = Some((None, Account::default(), String::new()));
+                app.account_dialog = Some((None, Account { name: worker_name().unwrap_or_default(), ..Account::default() }, String::new()));
             }
         }
         app
@@ -1288,7 +1288,7 @@ impl App {
             Action::Account(index) => {
                 self.account_dialog = Some(match index.and_then(|i| self.boxes.get(i).map(|b| (i, b))) {
                     Some((i, mailbox)) => (Some(i), mailbox.account.clone(), mailbox.password.clone()),
-                    None => (None, Account::default(), String::new()),
+                    None => (None, Account { name: worker_name().unwrap_or_default(), ..Account::default() }, String::new()),
                 });
             }
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),

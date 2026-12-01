@@ -116,6 +116,9 @@ pub struct Config {
     /// No cargar las imágenes remotas de los mensajes hasta que se pidan.
     #[serde(default)]
     pub block_remote: bool,
+    /// Sin sonido al llegar correo nuevo.
+    #[serde(default)]
+    pub mute: bool,
 }
 
 fn config_path() -> Option<PathBuf> {

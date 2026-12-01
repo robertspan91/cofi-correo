@@ -60,6 +60,8 @@ fn english(es: &'static str) -> &'static str {
         "Texto citado" => "Quoted text",
         "Imágenes" => "Images",
         "Cargar las imágenes remotas" => "Load remote images",
+        "Avisos" => "Alerts",
+        "Sonido al llegar correo" => "Sound when mail arrives",
         "La firma lleva el nombre, el cargo y el correo de esta cuenta." => "The signature carries this account's name, job title and address.",
         "Ver con formato" => "Show formatted",
         "Ver como texto" => "Show as text",
@@ -184,6 +186,32 @@ struct Compose {
     editor_failed: bool,
     /// Enviar (o guardar el borrador, si `true`) en ese instante: deja al editor entregar lo último escrito.
     due: Option<(std::time::Instant, bool)>,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
+}
+
+/// Toca el sonido que Windows tiene puesto para el correo nuevo, sin esperar a que acabe.
+fn new_mail_sound() {
+    #[cfg(windows)]
+    {
+        const SND_ASYNC: u32 = 0x0001;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_ALIAS: u32 = 0x0001_0000;
+        let play = |alias: &str| {
+            let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` es una cadena UTF-16 terminada en cero que vive durante la llamada; con SND_ALIAS
+            // Windows la copia antes de volver, y el módulo nulo es lo que pide un alias del sistema.
+            unsafe { PlaySoundW(wide.as_ptr(), 0, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) != 0 }
+        };
+        // Si el esquema de sonidos no tiene el de correo, vale el de las notificaciones.
+        if !play("MailBeep") {
+            play("SystemNotification");
+        }
+    }
 }
 
 /// La página del editor con formato, con su contenido de partida.
@@ -900,6 +928,9 @@ impl App {
                     let before = self.boxes[i].unseen.replace(count);
                     if before.is_some_and(|b| count > b) {
                         self.notice = Some("Correo nuevo");
+                        if !self.cfg.mute {
+                            new_mail_sound();
+                        }
                         self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
                     }
                 }
@@ -1382,6 +1413,19 @@ impl App {
                             if ui.checkbox(&mut load, label).changed() {
                                 app.cfg.block_remote = !load;
                                 app.show_remote = load;
+                                if !app.demo {
+                                    let _ = app.cfg.save();
+                                }
+                            }
+                        });
+                        self.group(ui, "Avisos", 200.0, |app, ui| {
+                            let mut sound = !app.cfg.mute;
+                            let label = app.t("Sonido al llegar correo");
+                            if ui.checkbox(&mut sound, label).changed() {
+                                app.cfg.mute = !sound;
+                                if sound {
+                                    new_mail_sound();
+                                }
                                 if !app.demo {
                                     let _ = app.cfg.save();
                                 }

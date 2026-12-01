@@ -27,12 +27,14 @@ struct Program {
     /// Con lo que empieza el nombre de su instalador: `<stem>-<versión>-windows-x64.msi`.
     stem: &'static str,
     icon: &'static [u8],
+    /// Su ejecutable, para saber si está abierto.
+    exe: &'static str,
 }
 
 const PROGRAMS: [Program; 3] = [
-    Program { name: "COFI Textos", about: "Procesador de textos (documentos, cartas, contratos)", repo: "robertspan91/wordcraft", stem: "wordcraft", icon: include_bytes!("../assets/textos.png") },
-    Program { name: "COFI Hojas", about: "Hoja de cálculo (tablas, cuentas, listados)", repo: "robertspan91/gridcraft", stem: "gridcraft", icon: include_bytes!("../assets/hojas.png") },
-    Program { name: "COFI Correo", about: "Correo electrónico", repo: "robertspan91/cofi-correo", stem: "cofi-correo", icon: include_bytes!("../assets/correo.png") },
+    Program { name: "COFI Textos", about: "Procesador de textos (documentos, cartas, contratos)", repo: "robertspan91/wordcraft", stem: "wordcraft", exe: "wordcraft.exe", icon: include_bytes!("../assets/textos.png") },
+    Program { name: "COFI Hojas", about: "Hoja de cálculo (tablas, cuentas, listados)", repo: "robertspan91/gridcraft", stem: "gridcraft", exe: "gridcraft.exe", icon: include_bytes!("../assets/hojas.png") },
+    Program { name: "COFI Correo", about: "Correo electrónico", repo: "robertspan91/cofi-correo", stem: "cofi-correo", exe: "cofi-correo.exe", icon: include_bytes!("../assets/correo.png") },
 ];
 
 /// Por dónde va la instalación de un programa.
@@ -122,16 +124,71 @@ fn install(program: &Program, report: &dyn Fn(Step)) -> Result<String, String> {
     if total != 0 && done != total {
         return Err("la descarga llegó incompleta".into());
     }
+    if is_running(program.exe) {
+        return Err(format!("{} está abierto. Ciérralo y pulsa Reintentar.", program.name));
+    }
     report(Step::Installing);
-    run_installer(&path)?;
+    let log = dir.join(format!("{}.log", program.stem));
+    let _ = std::fs::remove_file(&log);
+    run_installer(&path, &log).map_err(|why| match std::fs::read(&log).ok().and_then(|bytes| failure_in_log(&log_text(&bytes))) {
+        Some(detail) => format!("{why}.\n{detail}\nRegistro: {}", log.display()),
+        None => why,
+    })?;
     let _ = std::fs::remove_file(&path);
     Ok(version)
 }
 
+/// El registro de Windows Installer como texto: lo escribe en UTF-16 con marca de orden.
+fn log_text(bytes: &[u8]) -> String {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>()),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Lo que el registro dice del fallo: los errores anotados y la acción que devolvió el fallo
+/// («Return value 3»), que es la que hace terminar la instalación con el error 1603.
+fn failure_in_log(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut found: Vec<String> = Vec::new();
+    let mut add = |line: &str| {
+        let line: String = line.chars().take(260).collect();
+        if !found.contains(&line) && found.len() < 6 {
+            found.push(line);
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let is_error = line.starts_with("Error ") || line.contains(" -- Error ") || line.contains(": Error 0x") || line.contains("Product: ") && line.contains(" -- ");
+        if is_error {
+            add(line);
+        } else if line.contains("Return value 3") {
+            if let Some(before) = index.checked_sub(1).and_then(|i| lines.get(i)) {
+                add(before);
+            }
+            add(line);
+        }
+    }
+    (!found.is_empty()).then(|| found.join("\n"))
+}
+
+/// Si hay un proceso con ese nombre de ejecutable.
+#[cfg(windows)]
+fn is_running(exe: &str) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("tasklist.exe").args(["/FI", &format!("IMAGENAME eq {exe}"), "/NH", "/FO", "CSV"]).creation_flags(CREATE_NO_WINDOW).output();
+    output.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&exe.to_lowercase()))
+}
+
+#[cfg(not(windows))]
+fn is_running(_exe: &str) -> bool {
+    false
+}
+
 /// Ejecuta el instalador de Windows con su ventana de avance y espera a que acabe.
 #[cfg(windows)]
-fn run_installer(path: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("msiexec.exe").arg("/i").arg(path).args(["/passive", "/norestart"]).status().map_err(|e| e.to_string())?;
+fn run_installer(path: &Path, log: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("msiexec.exe").arg("/i").arg(path).args(["/passive", "/norestart", "/l*v"]).arg(log).status().map_err(|e| e.to_string())?;
     match status.code() {
         // 3010: instalado, pide reiniciar Windows.
         Some(0 | 3010) => Ok(()),
@@ -143,7 +200,7 @@ fn run_installer(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn run_installer(_path: &Path) -> Result<(), String> {
+fn run_installer(_path: &Path, _log: &Path) -> Result<(), String> {
     Err("los programas de COFI solo se instalan en Windows".into())
 }
 
@@ -264,7 +321,10 @@ impl eframe::App for App {
                                     ui.label(RichText::new(format!("Instalado (versión {version})")).size(12.0).color(OK));
                                 }
                                 Step::Failed(why) => {
-                                    ui.label(RichText::new(format!("No se pudo instalar: {why}")).size(12.0).color(BAD));
+                                    ui.add(egui::Label::new(RichText::new(format!("No se pudo instalar: {why}")).size(12.0).color(BAD)).wrap().selectable(true));
+                                    if why.contains("Registro: ") && ui.small_button("Copiar el detalle").clicked() {
+                                        ctx.copy_text(format!("{}: {why}", program.name));
+                                    }
                                 }
                             }
                         });
@@ -321,7 +381,7 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--demo");
-    let mut viewport = egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([560.0, 480.0]).with_resizable(false);
+    let mut viewport = egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([600.0, 520.0]).with_min_inner_size([560.0, 480.0]);
     if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
         let rgba = icon.to_rgba8();
         viewport = viewport.with_icon(egui::IconData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() });
@@ -342,6 +402,17 @@ mod tests {
         assert_eq!(version_from("https://github.com/otro/cofi-correo/releases/tag/v9.9.9", correo.repo), None);
         assert_eq!(version_from("https://github.com/robertspan91/cofi-correo/releases/tag/v1.0/../../x", correo.repo), None);
         assert_eq!(installer_url(correo, "0.11.2"), "https://github.com/robertspan91/cofi-correo/releases/download/v0.11.2/cofi-correo-0.11.2-windows-x64.msi");
+    }
+
+    #[test]
+    fn a_failed_install_reports_what_its_log_says_went_wrong() {
+        let log = "=== Verbose logging started ===\r\nAction start 11:20:01: InstallFiles.\r\nError 1306. Another application has exclusive access to the file 'C:\\x\\wordcraft.exe'.\r\nMSI (s) (A4:10) [11:20:03:100]: Product: COFI Textos -- Error 1306. Another application has exclusive access.\r\n\r\nCustomAction Foo returned actual error code 1603\r\nAction ended 11:20:03: InstallFiles. Return value 3.\r\nAction ended 11:20:03: INSTALL. Return value 3.\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(log.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(log_text(&utf16), log);
+        let detail = failure_in_log(&log_text(&utf16)).expect("the log names the failure");
+        assert!(detail.contains("Error 1306") && detail.contains("InstallFiles. Return value 3"), "{detail}");
+        assert!(detail.contains("returned actual error code 1603"), "the line before the failing action is kept: {detail}");
+        assert_eq!(failure_in_log("Action ended 11:20:03: INSTALL. Return value 1."), None);
     }
 
     #[test]

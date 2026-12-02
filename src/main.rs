@@ -214,6 +214,72 @@ fn new_mail_sound() {
     }
 }
 
+/// Parte una línea en trozos de texto y direcciones web (`true`): lo que empieza por `http://`,
+/// `https://` o `www.` hasta el primer espacio, sin la puntuación con la que acaba la frase.
+fn split_links(line: &str) -> Vec<(&str, bool)> {
+    let mut parts: Vec<(&str, bool)> = Vec::new();
+    let mut from = 0;
+    let mut search = 0;
+    while let Some(found) = ["https://", "http://", "www."].iter().filter_map(|mark| line[search..].find(mark)).min() {
+        let start = search + found;
+        let tail = &line[start..];
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '«' | '»')).unwrap_or(tail.len());
+        let url = tail[..end].trim_end_matches(['.', ',', ';', ':', ')', ']', '!', '?', '\'']);
+        // Un «www.» pegado a otra palabra, o el prefijo a secas, no es una dirección.
+        let glued = line[..start].chars().next_back().is_some_and(char::is_alphanumeric);
+        let bare = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").is_empty();
+        if glued || bare {
+            search = start + end.max(1);
+            continue;
+        }
+        if start > from {
+            parts.push((&line[from..start], false));
+        }
+        parts.push((url, true));
+        from = start + url.len();
+        search = from;
+    }
+    if from < line.len() {
+        parts.push((&line[from..], false));
+    }
+    parts
+}
+
+/// El texto de un mensaje, con sus direcciones web como enlaces que abren el navegador.
+fn linked_text(ui: &mut egui::Ui, text: &str) {
+    let label = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).size(14.0)).wrap().selectable(true));
+    };
+    // Las líneas sin enlaces van juntas, para poder seleccionarlas de una vez.
+    let mut plain = String::new();
+    for line in text.lines() {
+        let parts = split_links(line);
+        if !parts.iter().any(|(_, link)| *link) {
+            plain.push_str(line);
+            plain.push('\n');
+            continue;
+        }
+        if !plain.is_empty() {
+            label(ui, plain.trim_end_matches('\n'));
+            plain.clear();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (part, link) in parts {
+                if link {
+                    let url = if part.starts_with("www.") { format!("https://{part}") } else { part.to_string() };
+                    ui.add(egui::Hyperlink::from_label_and_url(RichText::new(part).size(14.0), url).open_in_new_tab(true));
+                } else {
+                    label(ui, part);
+                }
+            }
+        });
+    }
+    if !plain.is_empty() {
+        label(ui, plain.trim_end_matches('\n'));
+    }
+}
+
 /// La página del editor con formato, con su contenido de partida.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn editor_page(english: bool, initial: &str) -> String {
@@ -710,7 +776,7 @@ impl App {
                         html_rect = Some(rect);
                     } else {
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
+                            linked_text(ui, &body.text);
                         });
                     }
                 });
@@ -1783,7 +1849,7 @@ impl App {
                 self.web_rect = Some(rect);
             } else {
             egui::ScrollArea::vertical().id_salt("body").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(&body.text).size(14.0)).wrap().selectable(true));
+                linked_text(ui, &body.text);
                 // Las imágenes adjuntas (y las incrustadas en el mensaje) se muestran debajo del texto.
                 if !self.images_ready {
                     self.images_ready = true;
@@ -2590,4 +2656,17 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, demo)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_addresses_in_a_text_message_are_found_without_the_sentence_punctuation() {
+        assert_eq!(split_links("Revísalo aquí: https://olimpo.co-fi.es/fichaje/informe/Up_cR-K2x, gracias."), vec![("Revísalo aquí: ", false), ("https://olimpo.co-fi.es/fichaje/informe/Up_cR-K2x", true), (", gracias.", false)]);
+        assert_eq!(split_links("(ver www.co-fi.es) y <http://a.example/b?c=1&d=2>"), vec![("(ver ", false), ("www.co-fi.es", true), (") y <", false), ("http://a.example/b?c=1&d=2", true), (">", false)]);
+        assert_eq!(split_links("sin enlaces, ni awww.pega ni https:// a secas"), vec![("sin enlaces, ni awww.pega ni https:// a secas", false)]);
+        assert_eq!(split_links(""), Vec::<(&str, bool)>::new());
+    }
 }

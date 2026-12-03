@@ -973,10 +973,9 @@ impl App {
                     self.learn(&list);
                     if here && self.search.is_some() {
                         // A lo que da el servidor se suma lo que ya casaba en la carpeta abierta, sin repetir.
-                        let needle = query.to_lowercase();
                         if !self.search_results {
                             for h in &self.messages {
-                                let matches = h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle);
+                                let matches = mail::header_matches(h, &query);
                                 if matches && !list.iter().any(|x| x.uid == h.uid && x.folder == h.folder) {
                                     list.push(h.clone());
                                 }
@@ -1660,7 +1659,7 @@ impl App {
             // Los resultados del servidor ya vienen filtrados; el filtro local solo aplica a la carpeta.
             let needle = if self.search_results { String::new() } else { self.filter.trim().to_lowercase() };
             let only_unread = self.only_unread;
-            let rows: Vec<&Header> = self.messages.iter().filter(|h| !only_unread || !h.seen || self.is_selected(h)).filter(|h| needle.is_empty() || h.subject.to_lowercase().contains(&needle) || h.from_name.to_lowercase().contains(&needle) || h.from_addr.to_lowercase().contains(&needle)).collect();
+            let rows: Vec<&Header> = self.messages.iter().filter(|h| !only_unread || !h.seen || self.is_selected(h)).filter(|h| needle.is_empty() || mail::header_matches(h, &needle)).collect();
             if rows.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| ui.label(RichText::new(self.t("No hay mensajes.")).color(MUTED)));

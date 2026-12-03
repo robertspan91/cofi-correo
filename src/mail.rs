@@ -11,7 +11,7 @@ use std::time::Duration;
 /// Cuántos mensajes recientes se listan por carpeta.
 const PAGE: u32 = 1000;
 /// Cuántos resultados de una búsqueda en el servidor se traen por carpeta.
-const SEARCH_PER_FOLDER: usize = 50;
+const SEARCH_PER_FOLDER: usize = 200;
 
 pub fn spawn(rx: Receiver<Cmd>, tx: Sender<Event>, wake: impl Fn() + Send + Sync + 'static) {
     let wake: Wake = std::sync::Arc::new(wake);
@@ -187,7 +187,10 @@ impl<T: Read + Write> Conn<T> {
     /// se salta: la búsqueda da lo que encuentra en las demás.
     fn search(&mut self, query: &str, cancel: &std::sync::atomic::AtomicBool, send: &dyn Fn(Event)) -> Result<Vec<Header>, String> {
         let folders = self.all.clone();
-        let quoted = query.replace('\\', "\\\\").replace('"', "\\\"");
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for (i, folder) in folders.iter().enumerate() {
@@ -201,10 +204,10 @@ impl<T: Read + Write> Conn<T> {
             }
             // TEXT busca en cabeceras y cuerpo. Si el servidor rechaza una forma, se prueba la siguiente;
             // la última mira solo asunto, remitente y destinatario.
-            let mut attempts = vec![format!("CHARSET UTF-8 TEXT \"{quoted}\"")];
+            let mut attempts = vec![format!("CHARSET UTF-8 {}", search_criteria(&terms, false))];
             if query.is_ascii() {
-                attempts.push(format!("TEXT \"{quoted}\""));
-                attempts.push(format!("OR OR SUBJECT \"{quoted}\" FROM \"{quoted}\" TO \"{quoted}\""));
+                attempts.push(search_criteria(&terms, false));
+                attempts.push(search_criteria(&terms, true));
             }
             let mut found = None;
             let mut last_error = String::new();
@@ -799,6 +802,77 @@ pub fn extract_inline(html: &str) -> (String, Vec<Inline>) {
     (result, images)
 }
 
+/// Las palabras de una búsqueda. Cada una se busca por separado y el mensaje ha de tenerlas todas,
+/// estén donde estén (una en el remitente y otra en el asunto, por ejemplo). Lo que va entre comillas
+/// se busca junto, como una frase.
+pub fn search_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                if !quoted && !current.trim().is_empty() {
+                    terms.push(current.trim().to_string());
+                    current.clear();
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    terms.push(std::mem::take(&mut current));
+                }
+            }
+            c if c.is_control() => {}
+            c => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        terms.push(current.trim().to_string());
+    }
+    terms.truncate(8);
+    terms
+}
+
+/// Lo que se le pide al servidor: todas las palabras (IMAP une los criterios con «y»). `TEXT` mira
+/// cabeceras y cuerpo; `headers_only` se queda en asunto, remitente y destinatario, para servidores
+/// que rechazan `TEXT`.
+pub fn search_criteria(terms: &[String], headers_only: bool) -> String {
+    let parts: Vec<String> = terms
+        .iter()
+        .map(|term| {
+            let q = term.replace('\\', "\\\\").replace('"', "\\\"");
+            if headers_only {
+                format!("OR OR SUBJECT \"{q}\" FROM \"{q}\" TO \"{q}\"")
+            } else {
+                format!("TEXT \"{q}\"")
+            }
+        })
+        .collect();
+    parts.join(" ")
+}
+
+/// En minúsculas y sin tildes, para comparar «Rubén» con «ruben».
+pub fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            other => other,
+        })
+        .collect()
+}
+
+/// Si lo que se ve de un mensaje en la lista (asunto, remitente, destinatario) tiene todas las palabras.
+pub fn header_matches(header: &Header, query: &str) -> bool {
+    let seen = fold(&format!("{} {} {} {}", header.subject, header.from_name, header.from_addr, header.to));
+    search_terms(query).iter().all(|term| seen.contains(&fold(term)))
+}
+
 /// Lo escrito en el editor, en texto sin formato.
 pub fn html_to_plain(html: &str) -> String {
     let (html, _) = extract_inline(html);
@@ -922,6 +996,21 @@ mod tests {
         // El borrador conserva el formato.
         let draft = parse_body(&draft_text(&account, &out)).expect("draft parses");
         assert!(draft.html.is_some_and(|h| h.contains("<b style=\"color:#c00\">Ana</b>")));
+    }
+
+    #[test]
+    fn a_search_asks_for_every_word_wherever_it_is_and_keeps_quoted_phrases_together() {
+        assert_eq!(search_terms("  marley   factura "), ["marley", "factura"]);
+        assert_eq!(search_terms("\"factura agosto\" marley"), ["factura agosto", "marley"]);
+        assert!(search_terms("   ").is_empty());
+        assert_eq!(search_criteria(&search_terms("marley factura"), false), "TEXT \"marley\" TEXT \"factura\"");
+        assert_eq!(search_criteria(&search_terms("a\\b"), true), "OR OR SUBJECT \"a\\\\b\" FROM \"a\\\\b\" TO \"a\\\\b\"");
+        // Una palabra en el remitente y otra en el asunto: el mensaje casa; sin tildes también.
+        let header = Header { from_name: "Rubén Marley Legal.".into(), from_addr: "ruben@example.com".into(), subject: "Factura agosto.".into(), ..Header::default() };
+        assert!(header_matches(&header, "marley factura"));
+        assert!(header_matches(&header, "ruben FACTURA"));
+        assert!(!header_matches(&header, "marley presupuesto"));
+        assert!(header_matches(&header, ""));
     }
 
     #[test]
